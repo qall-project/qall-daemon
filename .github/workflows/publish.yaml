@@ -37,7 +37,7 @@ jobs:
     - name: Log in to Scaleway container registry
       uses: docker/login-action@v3
       with:
-          registry: rg.fr-par.scw.cloud
+          registry: rg.pl-waw.scw.cloud
           username: nologin
           password: ${{ secrets.DOCKER_REGISTRY_SECRET_KEY }}
 
@@ -57,8 +57,8 @@ jobs:
           # Adding platforms: Tells Buildx to build for both architectures
           platforms: linux/amd64,linux/arm64
           tags: |
-            rg.fr-par.scw.cloud/qall-project/qall-daemon:v${{ env.VERSION }}
-            rg.fr-par.scw.cloud/qall-project/qall-daemon:latest
+            rg.pl-waw.scw.cloud/qall-project/qall-daemon:v${{ env.VERSION }}
+            rg.pl-waw.scw.cloud/qall-project/qall-daemon:latest
           labels: |
             org.opencontainers.image.version="${{ env.VERSION }}"
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
