@@ -1,14 +1,16 @@
-package core
+package tests
 
 import (
 	"context"
 	"testing"
 
+	"github.com/qall-project/qall-daemon/server/internal/core"
 	"github.com/qall-project/qall-daemon/server/internal/object"
+	"github.com/qall-project/qall-daemon/server/internal/runtime"
 )
 
 func TestRegisterRunDataloaders_GroupsByTask(t *testing.T) {
-	core, err := NewDaemonCore(nil, "/fake/dir", nil, nil, &mockContainerRuntime{})
+	core, err := core.NewDaemonCore(nil, "/fake/dir", nil, nil, &mockContainerRuntime{})
 	if err != nil {
 		t.Fatalf("Error while creating daemon core: %v", err)
 	}
