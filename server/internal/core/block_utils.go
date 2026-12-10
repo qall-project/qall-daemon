@@ -98,42 +98,6 @@ func extractTaskPayload(ctx context.Context, hash string, reg registry.RegistryP
 		return nil, fmt.Errorf("mandatory 'runtime' field missing")
 	}
 
-	if metadataNode, err := block.LookupByString("metadata"); err == nil {
-		quantumRunsNode, err := metadataNode.LookupByString("quantum_runs")
-
-		if err == nil && quantumRunsNode.Kind() == ipld.Kind_List {
-			seen := make(map[string]struct{})
-			iterator := quantumRunsNode.ListIterator()
-
-			for !iterator.Done() {
-				_, quantumRunNode, err := iterator.Next()
-
-				if err != nil || quantumRunNode.Kind() != ipld.Kind_Map {
-					continue
-				}
-
-				inputFormatNode, err := quantumRunNode.LookupByString("input_format")
-
-				if err != nil || inputFormatNode.Kind() == ipld.Kind_Null {
-					continue
-				}
-
-				inputFormat, err := inputFormatNode.AsString()
-
-				if err != nil {
-					continue
-				}
-
-				if _, exists := seen[inputFormat]; exists {
-					continue
-				}
-
-				seen[inputFormat] = struct{}{}
-				payload.QuantumRunInputFormats = append(payload.QuantumRunInputFormats, inputFormat)
-			}
-		}
-	}
-
 	if envNode, err := block.LookupByString("environment"); err == nil && envNode.Kind() == ipld.Kind_Map {
 		if imgNode, err := envNode.LookupByString("image"); err == nil && imgNode.Kind() == ipld.Kind_String {
 			payload.Image, _ = imgNode.AsString()

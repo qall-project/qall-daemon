@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/qall-project/qall-daemon/server/internal/object"
 	"github.com/qall-project/qall-daemon/server/internal/runtime"
@@ -33,17 +34,9 @@ func (e *DaemonCore) RunTask(
 	// resolved against the entries registered by the parent request).
 	e.registerRunDataloaders(workflowRunId, dataloaderEntries)
 
-	taskPayload, err := getTaskPayload(
-		ctx,
-		taskHash,
-		e.registry,
-	)
-
+	taskPayload, err := getTaskPayload(ctx, taskHash, e.registry)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to resolve task payload: %w",
-			err,
-		)
+		return nil, fmt.Errorf("failed to resolve task payload: %w", err)
 	}
 
 	taskRun := object.TaskRun{
@@ -51,14 +44,10 @@ func (e *DaemonCore) RunTask(
 	}
 
 	taskRunId, err := e.taskStore.CreateTaskRun(ctx, taskRun)
-	taskRun.Id = taskRunId
-
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to persist task run: %w",
-			err,
-		)
+		return nil, fmt.Errorf("failed to persist task run: %w", err)
 	}
+	taskRun.Id = taskRunId
 
 	providerName := "local"
 	resourceName := "local"
@@ -81,26 +70,69 @@ func (e *DaemonCore) RunTask(
 
 	envVariables := e.buildProviderEnvVars(providerName, providerCredentials)
 
+	// Build the task image and (if required) the worker image in parallel.
+	var (
+		taskImageTag   string
+		workerImageTag string
+		workerPayload  object.TaskPayload
+	)
+
+	buildGroup, buildCtx := errgroup.WithContext(ctx)
+
+	buildGroup.Go(func() error {
+		tag, buildErr := e.buildTaskImage(buildCtx, taskPayload)
+		if buildErr != nil {
+			return fmt.Errorf("failed to build task image: %w", buildErr)
+		}
+
+		taskImageTag = tag
+
+		return nil
+	})
+
+	if workerHash != "" {
+		buildGroup.Go(func() error {
+			wp, payloadErr := getTaskPayload(buildCtx, workerHash, e.registry)
+			if payloadErr != nil {
+				return fmt.Errorf("failed to resolve worker payload: %w", payloadErr)
+			}
+
+			workerPayload = wp
+
+			tag, buildErr := e.buildWorkerImage(buildCtx, wp)
+			if buildErr != nil {
+				return fmt.Errorf("failed to build worker image: %w", buildErr)
+			}
+
+			workerImageTag = tag
+
+			return nil
+		})
+	}
+
+	if err := buildGroup.Wait(); err != nil {
+		_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
+		return nil, err
+	}
+
 	token := uuid.New().String()
-	workerAddresses := []string{}
+	var workerAddresses []string
 	var workerRun *object.WorkerRun
 
 	if workerHash != "" {
-		workerRun, err = e.startQuantumWorker(
+		workerRun, err = e.startQuantumWorkerWithImage(
 			ctx,
 			taskRun.Id,
 			workerHash,
+			workerImageTag,
+			workerPayload,
 			envVariables,
 			providerName,
 		)
 
 		if err != nil {
 			_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
-
-			return nil, fmt.Errorf(
-				"failed to start quantum worker: %w",
-				err,
-			)
+			return nil, fmt.Errorf("failed to start quantum worker: %w", err)
 		}
 
 		workerAddresses = append(workerAddresses, workerRun.Address)
@@ -120,44 +152,24 @@ func (e *DaemonCore) RunTask(
 		Dataloaders:          e.dataloadersForTask(workflowRunId, taskHash),
 	}
 
-	containerID, err := e.startTask(
-		ctx,
-		taskRuntimeArgs,
-	)
-
+	containerID, err := e.runtime.StartTask(ctx, taskImageTag, taskRuntimeArgs)
 	if err != nil {
 		if workerRun != nil {
 			e.stopWorkerRun(ctx, workerRun)
 		}
-
-		_ = e.taskStore.DeleteTaskRun(
-			ctx,
-			taskRun.Id,
-		)
-
-		return nil, fmt.Errorf(
-			"runtime execution failed: %w",
-			err,
-		)
+		_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
+		return nil, fmt.Errorf("runtime execution failed: %w", err)
 	}
 
 	taskRun.ContainerId = containerID
 	taskRun.Status = object.StatusRunning
 
-	if _, err := e.taskStore.UpdateTaskRun(
-		ctx,
-		taskRun,
-	); err != nil {
-		e.runtime.Stop(ctx, containerID)
-
+	if _, err := e.taskStore.UpdateTaskRun(ctx, taskRun); err != nil {
+		_ = e.runtime.Stop(ctx, containerID)
 		if workerRun != nil {
 			e.stopWorkerRun(ctx, workerRun)
 		}
-
-		return nil, fmt.Errorf(
-			"failed to persist task container: %w",
-			err,
-		)
+		return nil, fmt.Errorf("failed to persist task container: %w", err)
 	}
 
 	e.watchTaskRun(ctx, taskRun)
@@ -167,7 +179,6 @@ func (e *DaemonCore) RunTask(
 
 func (e *DaemonCore) GetTaskStatus(ctx context.Context, taskRunId string) (*object.TaskRun, error) {
 	taskRun, err := e.taskStore.GetTaskRun(ctx, taskRunId)
-
 	if err != nil {
 		return nil, fmt.Errorf("error querying task store: %w", err)
 	}
@@ -175,7 +186,6 @@ func (e *DaemonCore) GetTaskStatus(ctx context.Context, taskRunId string) (*obje
 	log.Printf("[Daemon] task run ID %s mapped to container ID %s", taskRunId, taskRun.ContainerId[:8])
 
 	status, err := e.runtime.GetStatus(ctx, taskRun.ContainerId)
-
 	if err != nil {
 		return nil, fmt.Errorf("failed to check worker status: %w", err)
 	}
