@@ -39,7 +39,7 @@ func resolveDaemonAddr(ctx context.Context, cli *client.Client, networkID string
 		return "", false, fmt.Errorf("failed to inspect network %s: %w", networkID, err)
 	}
 
-	gateway, err := bridgeGatewayIP(&netw.Network)
+	gateway, err := BridgeGatewayIP(&netw.Network)
 	if err != nil {
 		return "", false, fmt.Errorf("could not determine gateway IP of network %s: %w", networkID, err)
 	}
@@ -123,7 +123,7 @@ func validateWorkflowRunID(id string) error {
 	return nil
 }
 
-func bridgeGatewayIP(netw *network.Inspect) (string, error) {
+func BridgeGatewayIP(netw *network.Inspect) (string, error) {
 	for _, ipam := range netw.IPAM.Config {
 		if ipam.Gateway.IsValid() {
 			return ipam.Gateway.String(), nil

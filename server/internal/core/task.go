@@ -32,7 +32,7 @@ func (e *DaemonCore) RunTask(
 
 	// Cache the run's dataloader table (no-op for child submissions, which are
 	// resolved against the entries registered by the parent request).
-	e.registerRunDataloaders(workflowRunId, dataloaderEntries)
+	e.RegisterRunDataloaders(workflowRunId, dataloaderEntries)
 
 	taskPayload, err := GetTaskPayload(ctx, taskHash, e.registry)
 	if err != nil {
@@ -149,7 +149,7 @@ func (e *DaemonCore) RunTask(
 		WorkerAddresses:      workerAddresses,
 		Name:                 fmt.Sprintf("qall-task-%s", taskRunId[:8]),
 		EnvironmentVariables: envVariables,
-		Dataloaders:          e.dataloadersForTask(workflowRunId, taskHash),
+		Dataloaders:          e.DataloadersForTask(workflowRunId, taskHash),
 	}
 
 	containerID, err := e.runtime.StartTask(ctx, taskImageTag, taskRuntimeArgs)

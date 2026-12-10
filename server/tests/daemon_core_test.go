@@ -2,7 +2,6 @@ package tests
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,13 +11,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ipld/go-ipld-prime/node/basicnode"
 	builderobj "github.com/qall-project/qall-builder/pkg/object"
 	"github.com/qall-project/qall-daemon/server/internal/core"
+	"github.com/qall-project/qall-daemon/server/internal/datastore"
 	"github.com/qall-project/qall-daemon/server/internal/object"
+	"github.com/qall-project/qall-daemon/server/internal/registry"
 	"github.com/qall-project/qall-daemon/server/internal/runtime"
 )
 
+// --- Fakes ---
+
 type memoryBlockRegistry struct {
+	registry.RegistryProvider
 	blocks map[string][]byte
 }
 
@@ -31,13 +36,18 @@ func (m *memoryBlockRegistry) GetBlock(_ context.Context, hash string) ([]byte, 
 }
 
 type memoryTaskStore struct {
-	mu    sync.Mutex
-	seq   int
-	tasks map[string]object.TaskRun
+	datastore.MetadataStore
+	mu      sync.Mutex
+	seq     int
+	tasks   map[string]object.TaskRun
+	workers map[string]object.WorkerRun
 }
 
 func newMemoryTaskStore() *memoryTaskStore {
-	return &memoryTaskStore{tasks: make(map[string]object.TaskRun)}
+	return &memoryTaskStore{
+		tasks:   make(map[string]object.TaskRun),
+		workers: make(map[string]object.WorkerRun),
+	}
 }
 
 func (s *memoryTaskStore) CreateTaskRun(_ context.Context, tr object.TaskRun) (string, error) {
@@ -71,6 +81,42 @@ func (s *memoryTaskStore) DeleteTaskRun(_ context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.tasks, id)
+	return nil
+}
+
+func (s *memoryTaskStore) CreateWorkerRun(_ context.Context, wr object.WorkerRun) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	id := fmt.Sprintf("33333333-3333-3333-3333-%012d", s.seq)
+	wr.Id = id
+	s.workers[id] = wr
+	return id, nil
+}
+
+func (s *memoryTaskStore) UpdateWorkerRun(_ context.Context, wr object.WorkerRun) (object.WorkerRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workers[wr.Id] = wr
+	return wr, nil
+}
+
+func (s *memoryTaskStore) ListWorkerRunsByTask(_ context.Context, taskRunID string) ([]object.WorkerRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []object.WorkerRun
+	for _, w := range s.workers {
+		if w.TaskRunId == taskRunID {
+			out = append(out, w)
+		}
+	}
+	return out, nil
+}
+
+func (s *memoryTaskStore) DeleteWorkerRun(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.workers, id)
 	return nil
 }
 
@@ -150,26 +196,90 @@ func (f *fakeContainerRuntime) Stop(_ context.Context, containerID string) error
 	return nil
 }
 
-func mustJSON(t *testing.T, v any) []byte {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
+func (f *fakeContainerRuntime) StopAll(_ context.Context) error {
+	return nil
 }
 
+func (f *fakeContainerRuntime) Close() error {
+	return nil
+}
+
+// --- DAG-CBOR Worker Block Helpers ---
+
+func createWorkerNodeBlock(t *testing.T, payloadHash string) (string, []byte) {
+	t.Helper()
+	nb := basicnode.Prototype.Map.NewBuilder()
+	ma, _ := nb.BeginMap(2)
+
+	ma.AssembleKey().AssignString("type")
+	ma.AssembleValue().AssignString("worker_node")
+
+	ma.AssembleKey().AssignString("payload_hash")
+	ma.AssembleValue().AssignString(payloadHash)
+
+	ma.Finish()
+	return encodeAndHash(t, nb.Build())
+}
+
+func createWorkerPayloadBlock(
+	t *testing.T,
+	code, codeFormat, qallVersion, image string,
+	requirements []string,
+) (string, []byte) {
+	t.Helper()
+	nb := basicnode.Prototype.Map.NewBuilder()
+	ma, _ := nb.BeginMap(5)
+
+	ma.AssembleKey().AssignString("type")
+	ma.AssembleValue().AssignString("worker_payload")
+
+	ma.AssembleKey().AssignString("code_format")
+	ma.AssembleValue().AssignString(codeFormat)
+
+	ma.AssembleKey().AssignString("code")
+	ma.AssembleValue().AssignString(code)
+
+	ma.AssembleKey().AssignString("runtime")
+	runMa, _ := ma.AssembleValue().BeginMap(1)
+	runMa.AssembleKey().AssignString("qall_version")
+	runMa.AssembleValue().AssignString(qallVersion)
+	runMa.Finish()
+
+	ma.AssembleKey().AssignString("environment")
+	envMa, _ := ma.AssembleValue().BeginMap(2)
+	envMa.AssembleKey().AssignString("image")
+	envMa.AssembleValue().AssignString(image)
+	envMa.AssembleKey().AssignString("requirements")
+	reqMa, _ := envMa.AssembleValue().BeginList(int64(len(requirements)))
+	for _, r := range requirements {
+		reqMa.AssembleValue().AssignString(r)
+	}
+	reqMa.Finish()
+	envMa.Finish()
+
+	ma.Finish()
+	return encodeAndHash(t, nb.Build())
+}
+
+// --- Tests ---
+
 func TestRunTask_BuildsTaskAndWorkerImagesInParallel(t *testing.T) {
+	taskPayloadHash, taskPayloadData := createTaskPayloadBlock(
+		t, "def task(): pass", "python", "0.1.0", "python:3.11-slim", []string{"numpy"}, nil,
+	)
+	taskNodeHash, taskNodeData := createTaskNodeBlock(t, taskPayloadHash)
+
+	workerPayloadHash, workerPayloadData := createWorkerPayloadBlock(
+		t, "def worker(): pass", "python", "0.1.0", "python:3.11-slim", []string{"qiskit"},
+	)
+	workerNodeHash, workerNodeData := createWorkerNodeBlock(t, workerPayloadHash)
+
 	reg := &memoryBlockRegistry{
 		blocks: map[string][]byte{
-			"task-hash-1": mustJSON(t, object.TaskPayload{
-				Image:        "python:3.11-slim",
-				Requirements: []string{"numpy"},
-			}),
-			"worker-hash-1": mustJSON(t, object.TaskPayload{
-				Image:        "python:3.11-slim",
-				Requirements: []string{"qiskit"},
-			}),
+			taskPayloadHash:   taskPayloadData,
+			taskNodeHash:      taskNodeData,
+			workerPayloadHash: workerPayloadData,
+			workerNodeHash:    workerNodeData,
 		},
 	}
 
@@ -177,15 +287,17 @@ func TestRunTask_BuildsTaskAndWorkerImagesInParallel(t *testing.T) {
 	rt.buildDelay = 50 * time.Millisecond
 	store := newMemoryTaskStore()
 
-	daemon := core.NewDaemonCore(rt, reg, store, "/tmp/registry", map[string]object.ResourceAssignment{
-		"task-hash-1": {
-			ResourceProvider: "qaas",
-			ResourceNames:    []string{"QPU-SIRIUS"},
-			WorkerHash:       "worker-hash-1",
-		},
-	})
+	daemon, err := core.NewDaemonCore(reg, "/tmp/registry", store, nil, rt)
+	if err != nil {
+		t.Fatalf("NewDaemonCore failed: %v", err)
+	}
 
-	run, err := daemon.RunTask(context.Background(), "task-hash-1", "", nil, "wf-run-001", nil)
+	ctx := context.Background()
+	if _, err := daemon.CreateResourceAssignment(ctx, "qaas", taskNodeHash, workerNodeHash, []string{"QPU-SIRIUS"}); err != nil {
+		t.Fatalf("CreateResourceAssignment failed: %v", err)
+	}
+
+	run, err := daemon.RunTask(ctx, taskNodeHash, "", nil, "wf-run-001", nil)
 	if err != nil {
 		t.Fatalf("RunTask failed: %v", err)
 	}
@@ -201,10 +313,22 @@ func TestRunTask_BuildsTaskAndWorkerImagesInParallel(t *testing.T) {
 }
 
 func TestRunTask_RollsBackWorkerAndStoreOnTaskStartFailure(t *testing.T) {
+	taskPayloadHash, taskPayloadData := createTaskPayloadBlock(
+		t, "def task(): pass", "python", "0.1.0", "python:3.11-slim", nil, nil,
+	)
+	taskNodeHash, taskNodeData := createTaskNodeBlock(t, taskPayloadHash)
+
+	workerPayloadHash, workerPayloadData := createWorkerPayloadBlock(
+		t, "def worker(): pass", "python", "0.1.0", "python:3.11-slim", nil,
+	)
+	workerNodeHash, workerNodeData := createWorkerNodeBlock(t, workerPayloadHash)
+
 	reg := &memoryBlockRegistry{
 		blocks: map[string][]byte{
-			"task-hash-1":   mustJSON(t, object.TaskPayload{Image: "python:3.11-slim"}),
-			"worker-hash-1": mustJSON(t, object.TaskPayload{Image: "python:3.11-slim"}),
+			taskPayloadHash:   taskPayloadData,
+			taskNodeHash:      taskNodeData,
+			workerPayloadHash: workerPayloadData,
+			workerNodeHash:    workerNodeData,
 		},
 	}
 
@@ -212,15 +336,17 @@ func TestRunTask_RollsBackWorkerAndStoreOnTaskStartFailure(t *testing.T) {
 	rt.startTaskErr = errors.New("docker container create failed")
 	store := newMemoryTaskStore()
 
-	daemon := core.NewDaemonCore(rt, reg, store, "/tmp/registry", map[string]object.ResourceAssignment{
-		"task-hash-1": {
-			ResourceProvider: "qaas",
-			WorkerHash:       "worker-hash-1",
-		},
-	})
+	daemon, err := core.NewDaemonCore(reg, "/tmp/registry", store, nil, rt)
+	if err != nil {
+		t.Fatalf("NewDaemonCore failed: %v", err)
+	}
 
-	_, err := daemon.RunTask(context.Background(), "task-hash-1", "", nil, "wf-run-002", nil)
-	if err == nil {
+	ctx := context.Background()
+	if _, err := daemon.CreateResourceAssignment(ctx, "qaas", taskNodeHash, workerNodeHash, nil); err != nil {
+		t.Fatalf("CreateResourceAssignment failed: %v", err)
+	}
+
+	if _, err := daemon.RunTask(ctx, taskNodeHash, "", nil, "wf-run-002", nil); err == nil {
 		t.Fatal("expected error when StartTask fails")
 	}
 
@@ -232,24 +358,37 @@ func TestRunTask_RollsBackWorkerAndStoreOnTaskStartFailure(t *testing.T) {
 	}
 }
 
-func TestPrebuildWorkflowImages_DeduplicatesAndBuildsConcurrently_2(t *testing.T) {
+func TestPrebuildWorkflowImages_DeduplicatesAndBuildsConcurrently(t *testing.T) {
+	t1PayloadHash, t1PayloadData := createTaskPayloadBlock(t, "pass", "python", "0.1.0", "python:3.11", nil, nil)
+	t1NodeHash, t1NodeData := createTaskNodeBlock(t, t1PayloadHash)
+
+	t2PayloadHash, t2PayloadData := createTaskPayloadBlock(t, "pass", "python", "0.1.0", "python:3.12", nil, nil)
+	t2NodeHash, t2NodeData := createTaskNodeBlock(t, t2PayloadHash)
+
+	w1PayloadHash, w1PayloadData := createWorkerPayloadBlock(t, "pass", "python", "0.1.0", "python:3.11", []string{"qiskit"})
+	w1NodeHash, w1NodeData := createWorkerNodeBlock(t, w1PayloadHash)
+
 	reg := &memoryBlockRegistry{
 		blocks: map[string][]byte{
-			"t1": mustJSON(t, object.TaskPayload{Image: "python:3.11-slim"}),
-			"t2": mustJSON(t, object.TaskPayload{Image: "python:3.12-slim"}),
-			"w1": mustJSON(t, object.TaskPayload{Image: "python:3.11-slim"}),
+			t1PayloadHash: t1PayloadData, t1NodeHash: t1NodeData,
+			t2PayloadHash: t2PayloadData, t2NodeHash: t2NodeData,
+			w1PayloadHash: w1PayloadData, w1NodeHash: w1NodeData,
 		},
 	}
 
 	rt := newFakeRuntime()
 	rt.buildDelay = 40 * time.Millisecond
-	daemon := core.NewDaemonCore(rt, reg, newMemoryTaskStore(), "/tmp/registry", nil)
+
+	daemon, err := core.NewDaemonCore(reg, "/tmp/registry", newMemoryTaskStore(), nil, rt)
+	if err != nil {
+		t.Fatalf("NewDaemonCore failed: %v", err)
+	}
 
 	// Duplicate hashes in the slice must only trigger one build per unique hash
-	err := daemon.PrebuildWorkflowImages(
+	err = daemon.PrebuildWorkflowImages(
 		context.Background(),
-		[]string{"t1", "t1", "t2"},
-		[]string{"w1", "w1"},
+		[]string{"", t1NodeHash, t1NodeHash, t2NodeHash},
+		[]string{"", w1NodeHash, w1NodeHash},
 	)
 	if err != nil {
 		t.Fatalf("PrebuildWorkflowImages failed: %v", err)
@@ -293,7 +432,10 @@ func TestGetTaskStatus_CleansUpSecretFilesWhenDone(t *testing.T) {
 	rt := newFakeRuntime()
 	rt.statuses["ctr-finished-1234"] = object.StatusDone
 
-	daemon := core.NewDaemonCore(rt, &memoryBlockRegistry{}, store, "/tmp/registry", nil)
+	daemon, err := core.NewDaemonCore(&memoryBlockRegistry{}, "/tmp/registry", store, nil, rt)
+	if err != nil {
+		t.Fatalf("NewDaemonCore failed: %v", err)
+	}
 
 	res, err := daemon.GetTaskStatus(context.Background(), taskRunID)
 	if err != nil {

@@ -73,10 +73,10 @@ func TestRunTask_BuildsTaskAndWorkerImagesConcurrently(t *testing.T) {
 	)
 	taskNodeHash, taskNodeData := createTaskNodeBlock(t, taskPayloadHash)
 
-	workerPayloadHash, workerPayloadData := createTaskPayloadBlock(
-		t, "def worker(): pass", "python", "0.1.0", "python:3.11-slim", []string{"qiskit"}, nil,
+	workerPayloadHash, workerPayloadData := createWorkerPayloadBlock(
+		t, "def worker(): pass", "python", "0.1.0", "python:3.11-slim", []string{"qiskit"},
 	)
-	workerNodeHash, workerNodeData := createTaskNodeBlock(t, workerPayloadHash)
+	workerNodeHash, workerNodeData := createWorkerNodeBlock(t, workerPayloadHash)
 
 	reg := &mockRegistry{
 		blocks: map[string][]byte{
@@ -96,15 +96,12 @@ func TestRunTask_BuildsTaskAndWorkerImagesConcurrently(t *testing.T) {
 		t.Fatalf("NewDaemonCore failed: %v", err)
 	}
 
-	engine.SetResourceAssignments(map[string]object.ResourceAssignment{
-		taskNodeHash: {
-			ResourceProvider: "qaas",
-			ResourceNames:    []string{"QPU-SIRIUS"},
-			WorkerHash:       workerNodeHash,
-		},
-	})
+	ctx := context.Background()
+	if _, err := engine.CreateResourceAssignment(ctx, "qaas", taskNodeHash, workerNodeHash, []string{"QPU-SIRIUS"}); err != nil {
+		t.Fatalf("CreateResourceAssignment failed: %v", err)
+	}
 
-	run, err := engine.RunTask(context.Background(), taskNodeHash, "", nil, "wf-run-parallel", nil)
+	run, err := engine.RunTask(ctx, taskNodeHash, "", nil, "wf-run-parallel", nil)
 	if err != nil {
 		t.Fatalf("RunTask failed: %v", err)
 	}
@@ -125,10 +122,10 @@ func TestRunTask_RollsBackWorkerOnTaskStartFailure(t *testing.T) {
 	)
 	taskNodeHash, taskNodeData := createTaskNodeBlock(t, taskPayloadHash)
 
-	workerPayloadHash, workerPayloadData := createTaskPayloadBlock(
-		t, "def worker(): pass", "python", "0.1.0", "python:3.11-slim", nil, nil,
+	workerPayloadHash, workerPayloadData := createWorkerPayloadBlock(
+		t, "def worker(): pass", "python", "0.1.0", "python:3.11-slim", nil,
 	)
-	workerNodeHash, workerNodeData := createTaskNodeBlock(t, workerPayloadHash)
+	workerNodeHash, workerNodeData := createWorkerNodeBlock(t, workerPayloadHash)
 
 	reg := &mockRegistry{
 		blocks: map[string][]byte{
@@ -148,14 +145,12 @@ func TestRunTask_RollsBackWorkerOnTaskStartFailure(t *testing.T) {
 		t.Fatalf("NewDaemonCore failed: %v", err)
 	}
 
-	engine.SetResourceAssignments(map[string]object.ResourceAssignment{
-		taskNodeHash: {
-			ResourceProvider: "qaas",
-			WorkerHash:       workerNodeHash,
-		},
-	})
+	ctx := context.Background()
+	if _, err := engine.CreateResourceAssignment(ctx, "qaas", taskNodeHash, workerNodeHash, nil); err != nil {
+		t.Fatalf("CreateResourceAssignment failed: %v", err)
+	}
 
-	if _, err := engine.RunTask(context.Background(), taskNodeHash, "", nil, "wf-run-rollback", nil); err == nil {
+	if _, err := engine.RunTask(ctx, taskNodeHash, "", nil, "wf-run-rollback", nil); err == nil {
 		t.Fatal("expected error when StartTask fails")
 	}
 
@@ -164,15 +159,15 @@ func TestRunTask_RollsBackWorkerOnTaskStartFailure(t *testing.T) {
 	}
 }
 
-func TestPrebuildWorkflowImages_DeduplicatesAndBuildsConcurrently(t *testing.T) {
+func TestPrebuildWorkflowImages_DeduplicatesAndBuildsConcurrently_3(t *testing.T) {
 	t1PayloadHash, t1PayloadData := createTaskPayloadBlock(t, "pass", "python", "0.1.0", "python:3.11", nil, nil)
 	t1NodeHash, t1NodeData := createTaskNodeBlock(t, t1PayloadHash)
 
 	t2PayloadHash, t2PayloadData := createTaskPayloadBlock(t, "pass", "python", "0.1.0", "python:3.12", nil, nil)
 	t2NodeHash, t2NodeData := createTaskNodeBlock(t, t2PayloadHash)
 
-	w1PayloadHash, w1PayloadData := createTaskPayloadBlock(t, "pass", "python", "0.1.0", "python:3.11", []string{"qiskit"}, nil)
-	w1NodeHash, w1NodeData := createTaskNodeBlock(t, w1PayloadHash)
+	w1PayloadHash, w1PayloadData := createWorkerPayloadBlock(t, "pass", "python", "0.1.0", "python:3.11", []string{"qiskit"})
+	w1NodeHash, w1NodeData := createWorkerNodeBlock(t, w1PayloadHash)
 
 	reg := &mockRegistry{
 		blocks: map[string][]byte{
