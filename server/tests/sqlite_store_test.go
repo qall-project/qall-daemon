@@ -9,7 +9,7 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/object"
 )
 
-func setupTestDB(t *testing.T) *SQLiteStore {
+func setupTestDB(t *testing.T) *datastore.SQLiteStore {
 	t.Helper()
 	tempDir := t.TempDir()
 	store, err := datastore.NewSQLiteStore(tempDir)
@@ -19,7 +19,7 @@ func setupTestDB(t *testing.T) *SQLiteStore {
 	return store
 }
 
-func createTaskRun(t *testing.T, store *SQLiteStore, ctx context.Context, containerID string) string {
+func createTaskRun(t *testing.T, store *datastore.SQLiteStore, ctx context.Context, containerID string) string {
 	t.Helper()
 	id, err := store.CreateTaskRun(
 		ctx,

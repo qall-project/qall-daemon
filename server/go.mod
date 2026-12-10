@@ -11,7 +11,7 @@ require (
 	github.com/moby/moby/api v1.55.0
 	github.com/moby/moby/client v0.5.0
 	github.com/multiformats/go-multihash v0.2.3
-	github.com/qall-project/qall-builder v0.0.0-20261210135650-25652ea78eed
+	github.com/qall-project/qall-builder v0.1.0
 	github.com/qall-project/qall-registry/server v0.0.0-20261001132014-93bb5e60e682
 	golang.org/x/sync v0.24.0
 	google.golang.org/genproto/googleapis/api v0.0.0-20261012220534-4341edf3f941

@@ -34,7 +34,7 @@ func (e *DaemonCore) AuthTask(ctx context.Context, taskRunId string) (bool, erro
 
 	clientToken := tokens[0]
 
-	if err := e.verifyToken(taskRunId, clientToken); err != nil {
+	if err := e.VerifyToken(taskRunId, clientToken); err != nil {
 		log.Printf("[Security Alert] Unauthorized token '%s' - Error: %v", clientToken, err)
 		return false, fmt.Errorf("unauthorized or expired execution token")
 	}
@@ -44,7 +44,7 @@ func (e *DaemonCore) AuthTask(ctx context.Context, taskRunId string) (bool, erro
 	return true, nil
 }
 
-func (e *DaemonCore) verifyToken(taskRunId string, token string) error {
+func (e *DaemonCore) VerifyToken(taskRunId string, token string) error {
 	tokenPath := filepath.Join(hostSecretsDir, fmt.Sprintf("%s.token", taskRunId))
 
 	data, err := os.ReadFile(tokenPath)

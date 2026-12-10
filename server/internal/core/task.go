@@ -74,7 +74,7 @@ func (e *DaemonCore) RunTask(
 	var (
 		taskImageTag   string
 		workerImageTag string
-		workerPayload  object.TaskPayload
+		workerPayload  *object.WorkerPayload
 	)
 
 	buildGroup, buildCtx := errgroup.WithContext(ctx)
@@ -92,7 +92,7 @@ func (e *DaemonCore) RunTask(
 
 	if workerHash != "" {
 		buildGroup.Go(func() error {
-			wp, payloadErr := GetTaskPayload(buildCtx, workerHash, e.registry)
+			wp, payloadErr := GetWorkerPayload(buildCtx, workerHash, e.registry)
 			if payloadErr != nil {
 				return fmt.Errorf("failed to resolve worker payload: %w", payloadErr)
 			}

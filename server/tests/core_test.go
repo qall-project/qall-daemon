@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"testing"
 
+	builderobj "github.com/qall-project/qall-builder/pkg/object"
+	"github.com/qall-project/qall-daemon/server/internal/core"
 	dsObj "github.com/qall-project/qall-daemon/server/internal/datastore"
 	"github.com/qall-project/qall-daemon/server/internal/object"
 )
@@ -84,7 +86,7 @@ func (m *mockMetaStore) ListArtifactsByTask(ctx context.Context, taskRunID strin
 
 type mockContainerRuntime struct{}
 
-func (m *mockContainerRuntime) CreateImage(ctx context.Context, targetImageName, baseImageName, qallVersion string, requirements []string) (string, error) {
+func (m *mockContainerRuntime) CreateImage(ctx context.Context, targetImageName string, payload builderobj.BuildPayload) (string, error) {
 	return targetImageName + ":test", nil
 }
 
@@ -113,7 +115,7 @@ func (m *mockContainerRuntime) Close() error {
 }
 
 func TestEngine_RunTask_TaskHashEmpty(t *testing.T) {
-	engine, err := NewDaemonCore(nil, "/fake/dir", nil, nil, &mockContainerRuntime{})
+	engine, err := core.NewDaemonCore(nil, "/fake/dir", nil, nil, &mockContainerRuntime{})
 	if err != nil {
 		t.Fatalf("Error while creating daemon engine: %v", err)
 	}
@@ -126,7 +128,7 @@ func TestEngine_RunTask_TaskHashEmpty(t *testing.T) {
 }
 
 func TestEngine_RunTask_WorkflowRunIdEmpty(t *testing.T) {
-	engine, err := NewDaemonCore(nil, "/fake/dir", nil, nil, &mockContainerRuntime{})
+	engine, err := core.NewDaemonCore(nil, "/fake/dir", nil, nil, &mockContainerRuntime{})
 	if err != nil {
 		t.Fatalf("Error while creating daemon engine: %v", err)
 	}
@@ -188,12 +190,12 @@ func TestEngine_CreateArtifact(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mockBS := newMockBlockStore()
 			mockMeta := &mockMetaStore{}
-			engine, err := NewDaemonCore(nil, "", mockMeta, mockBS, &mockContainerRuntime{})
+			engine, err := core.NewDaemonCore(nil, "", mockMeta, mockBS, &mockContainerRuntime{})
 			if err != nil {
 				t.Fatalf("Error while creating daemon engine: %v", err)
 			}
 
-			req := object.ArtifactRequest{Payload: tt.payload, TaskRunId: tt.taskRunId}
+			req := object.CreateArtifactRequest{Payload: tt.payload, TaskRunId: tt.taskRunId}
 			artifact, err := engine.CreateArtifact(ctx, req, tt.auth)
 
 			if tt.expectErr {
@@ -228,7 +230,7 @@ func TestEngine_CreateArtifact(t *testing.T) {
 
 func TestEngine_GetArtifact(t *testing.T) {
 	mockBS := newMockBlockStore()
-	engine, err := NewDaemonCore(nil, "", nil, mockBS, &mockContainerRuntime{})
+	engine, err := core.NewDaemonCore(nil, "", nil, mockBS, &mockContainerRuntime{})
 	if err != nil {
 		t.Fatalf("Error while creating daemon engine: %v", err)
 	}
@@ -282,7 +284,7 @@ func TestEngine_GetArtifact(t *testing.T) {
 
 func TestEngine_ListArtifacts(t *testing.T) {
 	mockMeta := &mockMetaStore{}
-	engine, err := NewDaemonCore(nil, "", mockMeta, nil, &mockContainerRuntime{})
+	engine, err := core.NewDaemonCore(nil, "", mockMeta, nil, &mockContainerRuntime{})
 	if err != nil {
 		t.Fatalf("Error while creating daemon engine: %v", err)
 	}

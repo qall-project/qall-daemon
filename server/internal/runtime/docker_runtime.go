@@ -239,7 +239,7 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 	workerDataloadersPath := "/run/secrets/qall_dataloaders"
 	taskSandboxDir := "/workdir"
 
-	sandboxHostDir, err := mappingSandboxDir(args.WorkflowRunId)
+	sandboxHostDir, err := MappingSandboxDir(args.WorkflowRunId)
 	if err != nil {
 		cleanupSecrets()
 		return "", fmt.Errorf("failed to resolve task sandbox directory: %w", err)
@@ -404,6 +404,7 @@ func (d *DockerRuntime) StartWorker(ctx context.Context, imageTag string, args o
 			NetworkMode: container.NetworkMode(d.networkName),
 		},
 	})
+
 	if err != nil {
 		os.Remove(tokenPath)
 		return "", fmt.Errorf("failed to create worker container: %w", err)
@@ -415,6 +416,7 @@ func (d *DockerRuntime) StartWorker(ctx context.Context, imageTag string, args o
 	}
 
 	log.Printf("[Docker-Worker] Container %s started for TaskRun %s", resp.ID[:8], args.TaskRunId)
+
 	return resp.ID, nil
 }
 

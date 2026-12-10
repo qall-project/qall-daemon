@@ -72,8 +72,7 @@ func ExtractTaskPayload(ctx context.Context, hash string, reg registry.RegistryP
 	log.Printf("'task_payload' block reached. Extracting execution metadata.")
 
 	payload := &object.TaskPayload{
-		Requirements:           make([]string, 0),
-		QuantumRunInputFormats: make([]string, 0),
+		Requirements: make([]string, 0),
 	}
 
 	if typeNode, err := block.LookupByString("type"); err == nil {
@@ -242,7 +241,7 @@ func extractBlock(ctx context.Context, hash string, reg registry.RegistryProvide
 		return nil, fmt.Errorf("failed to fetch block %s: %w", hash, err)
 	}
 
-	if err := verifyCID(data, hash); err != nil {
+	if err := VerifyCID(data, hash); err != nil {
 		return nil, fmt.Errorf("integrity compromised for block %s: %w", hash, err)
 	}
 
@@ -266,7 +265,7 @@ func decodeDAGCBOR(data []byte) (ipld.Node, error) {
 	return nodeBuilder.Build(), nil
 }
 
-func verifyCID(data []byte, hash string) error {
+func VerifyCID(data []byte, hash string) error {
 	targetCID, err := cid.Decode(hash)
 
 	if err != nil {

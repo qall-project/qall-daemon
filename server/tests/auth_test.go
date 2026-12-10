@@ -5,14 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/qall-project/qall-daemon/server/internal/core"
 )
+
+var hostSecretsDir = "/tmp/qall-secrets"
 
 func TestVerifyToken(t *testing.T) {
 	originalDir := hostSecretsDir
 	hostSecretsDir = t.TempDir()
 	defer func() { hostSecretsDir = originalDir }()
 
-	dcore := &DaemonCore{}
+	dcore := &core.DaemonCore{}
 
 	validTaskRunId := "task-1234"
 	validToken := "super-secret-token"
@@ -51,7 +55,7 @@ func TestVerifyToken(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := dcore.verifyToken(tt.taskRunId, tt.inputToken)
+			err := dcore.VerifyToken(tt.taskRunId, tt.inputToken)
 
 			if tt.expectError && err == nil {
 				t.Errorf("Expected an error but got none")
