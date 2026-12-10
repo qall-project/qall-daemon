@@ -1,17 +1,18 @@
-package datastore
+package tests
 
 import (
 	"context"
 	"testing"
 	"time"
 
+	"github.com/qall-project/qall-daemon/server/internal/datastore"
 	"github.com/qall-project/qall-daemon/server/internal/object"
 )
 
 func setupTestDB(t *testing.T) *SQLiteStore {
 	t.Helper()
 	tempDir := t.TempDir()
-	store, err := NewSQLiteStore(tempDir)
+	store, err := datastore.NewSQLiteStore(tempDir)
 	if err != nil {
 		t.Fatalf("Failed to initialize test SQLite store: %v", err)
 	}

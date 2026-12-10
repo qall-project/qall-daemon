@@ -16,7 +16,7 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/registry"
 )
 
-func getTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.TaskPayload, error) {
+func GetTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.TaskPayload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -42,7 +42,7 @@ func getTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvi
 
 		payloadHashStr, _ := payloadHash.AsString()
 
-		return extractTaskPayload(ctx, payloadHashStr, reg)
+		return ExtractTaskPayload(ctx, payloadHashStr, reg)
 	} else if blockTypeStr == "task_payload" {
 		return nil, fmt.Errorf("invalid hash reference: encountered a task_payload block %s without a parent node block", hash)
 	} else {
@@ -50,7 +50,7 @@ func getTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvi
 	}
 }
 
-func extractTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.TaskPayload, error) {
+func ExtractTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.TaskPayload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -124,7 +124,7 @@ func extractTaskPayload(ctx context.Context, hash string, reg registry.RegistryP
 	return payload, nil
 }
 
-func getWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.WorkerPayload, error) {
+func GetWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.WorkerPayload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -150,7 +150,7 @@ func getWorkerPayload(ctx context.Context, hash string, reg registry.RegistryPro
 
 		payloadHashStr, _ := payloadHash.AsString()
 
-		return extractWorkerPayload(ctx, payloadHashStr, reg)
+		return ExtractWorkerPayload(ctx, payloadHashStr, reg)
 	} else if blockTypeStr == "worker_payload" {
 		return nil, fmt.Errorf("invalid hash reference: encountered a worker_payload block %s without a parent node block", hash)
 	} else {
@@ -158,7 +158,7 @@ func getWorkerPayload(ctx context.Context, hash string, reg registry.RegistryPro
 	}
 }
 
-func extractWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.WorkerPayload, error) {
+func ExtractWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.WorkerPayload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {

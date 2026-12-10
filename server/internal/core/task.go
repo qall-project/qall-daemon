@@ -34,7 +34,7 @@ func (e *DaemonCore) RunTask(
 	// resolved against the entries registered by the parent request).
 	e.registerRunDataloaders(workflowRunId, dataloaderEntries)
 
-	taskPayload, err := getTaskPayload(ctx, taskHash, e.registry)
+	taskPayload, err := GetTaskPayload(ctx, taskHash, e.registry)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve task payload: %w", err)
 	}
@@ -92,7 +92,7 @@ func (e *DaemonCore) RunTask(
 
 	if workerHash != "" {
 		buildGroup.Go(func() error {
-			wp, payloadErr := getTaskPayload(buildCtx, workerHash, e.registry)
+			wp, payloadErr := GetTaskPayload(buildCtx, workerHash, e.registry)
 			if payloadErr != nil {
 				return fmt.Errorf("failed to resolve worker payload: %w", payloadErr)
 			}

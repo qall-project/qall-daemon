@@ -1,4 +1,4 @@
-package runtime
+package tests
 
 import (
 	"encoding/json"
@@ -10,6 +10,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 
 	"github.com/qall-project/qall-daemon/server/internal/object"
+	"github.com/qall-project/qall-daemon/server/internal/runtime"
 )
 
 func TestBridgeGatewayIP(t *testing.T) {
@@ -54,7 +55,7 @@ func TestBridgeGatewayIP(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := bridgeGatewayIP(tt.netw)
+			got, err := runtime.BridgeGatewayIP(tt.netw)
 
 			if tt.wantErr {
 				if err == nil {
@@ -120,7 +121,7 @@ func TestTaskSandboxDir(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := taskSandboxDir(tt.runID)
+			got, err := runtime.TaskSandboxDir(tt.runID)
 
 			if tt.wantErr {
 				if err == nil {
@@ -204,7 +205,7 @@ func TestDataloaderFileSources(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := dataloaderFileSources(tt.specs)
+			got := runtime.DataloaderFileSources(tt.specs)
 
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %v, want %v", got, tt.want)
@@ -229,7 +230,7 @@ func TestMarshalDataloadersSecrets(t *testing.T) {
 		},
 	}
 
-	data, err := marshalDataloadersSecrets(specs)
+	data, err := runtime.MarshalDataloadersSecrets(specs)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
