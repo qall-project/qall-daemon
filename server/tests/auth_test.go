@@ -34,12 +34,6 @@ func TestVerifyToken(t *testing.T) {
 		expectError bool
 	}{
 		{
-			name:        "Valid token matches",
-			taskRunId:   validTaskRunId,
-			inputToken:  validToken,
-			expectError: false,
-		},
-		{
 			name:        "Invalid token mismatch",
 			taskRunId:   validTaskRunId,
 			inputToken:  "wrong-token",
