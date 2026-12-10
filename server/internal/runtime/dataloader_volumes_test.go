@@ -2,9 +2,7 @@ package runtime
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -146,7 +144,7 @@ func TestIsRemoteDataloaderSrc(t *testing.T) {
 	}
 }
 
-func TestRcloneConfigForDataloaderS3(t *testing.T) {
+func TestRcloneDriverOptsS3(t *testing.T) {
 	spec := object.DataloaderSpec{
 		Name: "mnist",
 		Src:  "s3://bucket/prefix",
@@ -160,69 +158,118 @@ func TestRcloneConfigForDataloaderS3(t *testing.T) {
 		},
 	}
 
-	remote, configBase64, err := rcloneConfigForDataloader(spec)
+	opts, err := rcloneDriverOpts(spec)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if remote != "s3:bucket/prefix" {
-		t.Fatalf("remote = %q, want %q", remote, "s3:bucket/prefix")
+	want := map[string]string{
+		// Backend selection and remote path: the split form, no "remote"
+		// named-section lookup and no config file.
+		"type": "s3",
+		"path": "bucket/prefix",
+		// Flat backend parameters, s3-prefixed.
+		"s3-access-key-id":     "AKIAEXAMPLEKEY",
+		"s3-secret-access-key": "supersecretvalue",
+		"s3-session-token":     "sessiontokenvalue",
+		"s3-region":            "fr-par",
+		"s3-endpoint":          "http://minio:9000",
+		"s3-provider":          "Other",
+		"s3-force-path-style":  "true",
+		// VFS/mount options.
+		"vfs-cache-mode":     "writes",
+		"vfs-cache-max-size": "10G",
+		"dir-cache-time":     "1m",
+		"poll-interval":      "15s",
+		"read-only":          "false",
+		"allow-other":        "true",
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(configBase64)
-	if err != nil {
-		t.Fatalf("config is not valid base64: %v", err)
-	}
-
-	ini := string(decoded)
-	for _, want := range []string{
-		"[s3]",
-		"type = s3",
-		"access_key_id = AKIAEXAMPLEKEY",
-		"secret_access_key = supersecretvalue",
-		"endpoint = http://minio:9000",
-		"session_token = sessiontokenvalue",
-		"region = fr-par",
-		"provider = Other",
-		"force_path_style = true",
-	} {
-		if !strings.Contains(ini, want) {
-			t.Fatalf("config %q does not contain %q", ini, want)
+	for key, value := range want {
+		if got := opts[key]; got != value {
+			t.Fatalf("opts[%q] = %q, want %q", key, got, value)
 		}
+	}
+
+	// The plugin has no "remote"/"config"/"cache-dir"/"umask" contract: a
+	// "remote" value would be resolved as a section of the plugin's own
+	// (empty) rclone.conf, and the others are not plugin options at all.
+	for _, banned := range []string{"remote", "config", "cache-dir", "umask"} {
+		if _, ok := opts[banned]; ok {
+			t.Fatalf("opts must not contain %q: %+v", banned, opts)
+		}
+	}
+
+	if len(opts) != len(want) {
+		t.Fatalf("unexpected extra options: %+v", opts)
 	}
 }
 
-func TestRcloneConfigForDataloaderS3WithoutEndpoint(t *testing.T) {
+func TestRcloneDriverOptsS3WithoutEndpoint(t *testing.T) {
 	spec := object.DataloaderSpec{
 		Name:        "aws",
 		Src:         "s3://bucket",
 		Credentials: map[string]string{"access_key_id": "AKIAEXAMPLEKEY", "secret_access_key": "supersecretvalue"},
 	}
 
-	remote, configBase64, err := rcloneConfigForDataloader(spec)
+	opts, err := rcloneDriverOpts(spec)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if remote != "s3:bucket" {
-		t.Fatalf("remote = %q, want %q", remote, "s3:bucket")
+	if opts["type"] != "s3" || opts["path"] != "bucket" {
+		t.Fatalf("unexpected type/path: %+v", opts)
+	}
+	if opts["s3-access-key-id"] != "AKIAEXAMPLEKEY" || opts["s3-secret-access-key"] != "supersecretvalue" {
+		t.Fatalf("unexpected credentials: %+v", opts)
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(configBase64)
-	if err != nil {
-		t.Fatalf("config is not valid base64: %v", err)
-	}
-
-	ini := string(decoded)
-	if strings.Contains(ini, "provider = Other") {
-		t.Fatalf("provider = Other must only be set when an endpoint is configured: %q", ini)
-	}
-	if strings.Contains(ini, "force_path_style") {
-		t.Fatalf("force_path_style must only be set when an endpoint is configured: %q", ini)
+	for _, key := range []string{"s3-provider", "s3-force-path-style", "s3-endpoint"} {
+		if _, ok := opts[key]; ok {
+			t.Fatalf("%q must only be set when an endpoint is configured: %+v", key, opts)
+		}
 	}
 }
 
-func TestRcloneConfigForDataloaderAzure(t *testing.T) {
+func TestRcloneDriverOptsGS(t *testing.T) {
+	spec := object.DataloaderSpec{
+		Name: "gcs-data",
+		Src:  "gs://bucket/prefix",
+		Credentials: map[string]string{
+			"token":         "oauthaccesstokenvalue",
+			"project":       "my-project",
+			"client_id":     "my-client-id",
+			"client_secret": "supersecretclientsecret",
+		},
+	}
+
+	opts, err := rcloneDriverOpts(spec)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	for key, value := range map[string]string{
+		"type":             "gs",
+		"path":             "bucket/prefix",
+		"gs-token":         "oauthaccesstokenvalue",
+		"gs-project-id":    "my-project",
+		"gs-client-id":     "my-client-id",
+		"gs-client-secret": "supersecretclientsecret",
+		"allow-other":      "true",
+	} {
+		if got := opts[key]; got != value {
+			t.Fatalf("opts[%q] = %q, want %q", key, got, value)
+		}
+	}
+
+	for _, banned := range []string{"remote", "config", "cache-dir", "umask"} {
+		if _, ok := opts[banned]; ok {
+			t.Fatalf("opts must not contain %q: %+v", banned, opts)
+		}
+	}
+}
+
+func TestRcloneDriverOptsAzure(t *testing.T) {
 	spec := object.DataloaderSpec{
 		Name: "blobs",
 		Src:  "az://container/data",
@@ -232,98 +279,38 @@ func TestRcloneConfigForDataloaderAzure(t *testing.T) {
 		},
 	}
 
-	remote, configBase64, err := rcloneConfigForDataloader(spec)
+	opts, err := rcloneDriverOpts(spec)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if remote != "azureblob:container/data" {
-		t.Fatalf("remote = %q, want %q", remote, "azureblob:container/data")
-	}
-
-	decoded, err := base64.StdEncoding.DecodeString(configBase64)
-	if err != nil {
-		t.Fatalf("config is not valid base64: %v", err)
-	}
-
-	ini := string(decoded)
-	for _, want := range []string{"type = azureblob", "account = myaccount", "key = supersecretaccountkey"} {
-		if !strings.Contains(ini, want) {
-			t.Fatalf("config %q does not contain %q", ini, want)
+	for key, value := range map[string]string{
+		"type":              "azureblob",
+		"path":              "container/data",
+		"azureblob-account": "myaccount",
+		"azureblob-key":     "supersecretaccountkey",
+		"allow-other":       "true",
+	} {
+		if got := opts[key]; got != value {
+			t.Fatalf("opts[%q] = %q, want %q", key, got, value)
 		}
 	}
 }
 
-func TestRcloneConfigForDataloaderUnsupportedScheme(t *testing.T) {
+func TestRcloneDriverOptsUnsupportedScheme(t *testing.T) {
 	spec := object.DataloaderSpec{
 		Name:        "ftp",
 		Src:         "ftp://bucket/prefix",
 		Credentials: map[string]string{"secret": "supersecretvalue"},
 	}
 
-	_, _, err := rcloneConfigForDataloader(spec)
+	_, err := rcloneDriverOpts(spec)
 	if err == nil {
 		t.Fatal("expected an error for an unsupported scheme")
 	}
 
 	if !strings.Contains(err.Error(), "unsupported dataloader backend") {
 		t.Fatalf("unexpected error message: %v", err)
-	}
-
-	if strings.Contains(err.Error(), "supersecretvalue") {
-		t.Fatalf("error message leaks credentials: %v", err)
-	}
-}
-
-func TestRcloneDriverOpts(t *testing.T) {
-	spec := object.DataloaderSpec{
-		Name:        "mnist",
-		Src:         "s3://bucket/prefix",
-		Credentials: map[string]string{"key": "AKIAEXAMPLEKEY", "secret": "supersecretvalue"},
-	}
-
-	opts, err := rcloneDriverOpts(spec, "/tmp/qall/dataloaders/run/mnist/cache")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	want := map[string]string{
-		"remote":             "s3:bucket/prefix",
-		"vfs-cache-mode":     "writes",
-		"vfs-cache-max-size": "10G",
-		"dir-cache-time":     "1m",
-		"poll-interval":      "15s",
-		"read-only":          "false",
-		"cache-dir":          "/tmp/qall/dataloaders/run/mnist/cache",
-		"umask":              "0022",
-	}
-
-	for key, value := range want {
-		if got := opts[key]; got != value {
-			t.Fatalf("opts[%q] = %q, want %q", key, got, value)
-		}
-	}
-
-	configBase64, ok := opts["config"]
-	if !ok || configBase64 == "" {
-		t.Fatalf("missing config driver option: %+v", opts)
-	}
-
-	if _, err := base64.StdEncoding.DecodeString(configBase64); err != nil {
-		t.Fatalf("config driver option is not valid base64: %v", err)
-	}
-}
-
-func TestRcloneDriverOptsErrorDoesNotLeakCredentials(t *testing.T) {
-	spec := object.DataloaderSpec{
-		Name:        "nope",
-		Src:         "ftp://bucket/prefix",
-		Credentials: map[string]string{"secret": "supersecretvalue"},
-	}
-
-	_, err := rcloneDriverOpts(spec, "/tmp/cache")
-	if err == nil {
-		t.Fatal("expected an error for an unsupported scheme")
 	}
 
 	if strings.Contains(err.Error(), "supersecretvalue") {
@@ -405,6 +392,7 @@ func TestIsRclonePlugin(t *testing.T) {
 		want   bool
 	}{
 		{name: "install alias", plugin: plugin.Plugin{Name: "rclone"}, want: true},
+		{name: "aliased name with tag", plugin: plugin.Plugin{Name: "rclone:latest"}, want: true},
 		{name: "remote reference", plugin: plugin.Plugin{Name: "rclone/docker-volume-rclone:amd64"}, want: true},
 		{name: "remote reference only", plugin: plugin.Plugin{Name: "some-alias", PluginReference: "rclone/docker-volume-rclone:amd64"}, want: true},
 		{name: "unrelated plugin", plugin: plugin.Plugin{Name: "local-persist"}, want: false},
@@ -419,47 +407,8 @@ func TestIsRclonePlugin(t *testing.T) {
 	}
 }
 
-func TestDataloaderCacheDir(t *testing.T) {
-	got, err := dataloaderCacheDir("/tmp/qall", "run-1", "mnist")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	want := filepath.Join("/tmp/qall", "dataloaders", "run-1", "mnist", "cache")
-	if got != want {
-		t.Fatalf("dataloaderCacheDir = %q, want %q", got, want)
-	}
-
-	if got, err := dataloaderCacheDir("", "run-1", "mnist"); err != nil || !strings.HasPrefix(got, DefaultHostVolumesRoot) {
-		t.Fatalf("empty root must default to %q, got %q (err: %v)", DefaultHostVolumesRoot, got, err)
-	}
-
-	invalid := []struct {
-		name   string
-		runID  string
-		loader string
-	}{
-		{name: "empty run id", runID: "", loader: "mnist"},
-		{name: "traversing run id", runID: "..", loader: "mnist"},
-		{name: "separator in run id", runID: "run/1", loader: "mnist"},
-		{name: "empty dataloader name", runID: "run-1", loader: ""},
-		{name: "dot dataloader name", runID: "run-1", loader: "."},
-		{name: "traversing dataloader name", runID: "run-1", loader: ".."},
-		{name: "separator in dataloader name", runID: "run-1", loader: "a/b"},
-		{name: "control character in dataloader name", runID: "run-1", loader: "a\x00b"},
-	}
-
-	for _, tt := range invalid {
-		t.Run(tt.name, func(t *testing.T) {
-			if got, err := dataloaderCacheDir("/tmp/qall", tt.runID, tt.loader); err == nil {
-				t.Fatalf("expected an error, got %q", got)
-			}
-		})
-	}
-}
-
 func TestDataloaderMountsLocalOnly(t *testing.T) {
-	daemonRuntime := &DockerRuntime{hostVolumesRoot: t.TempDir()}
+	daemonRuntime := &DockerRuntime{}
 
 	mounts, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", []object.DataloaderSpec{
 		{Name: "local", Src: "file:///tmp/qall-test-data", Dst: "data"},
@@ -480,7 +429,7 @@ func TestDataloaderMountsLocalOnly(t *testing.T) {
 }
 
 func TestDataloaderMountsRemoteWithoutPluginClient(t *testing.T) {
-	daemonRuntime := &DockerRuntime{hostVolumesRoot: t.TempDir()}
+	daemonRuntime := &DockerRuntime{}
 
 	_, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", []object.DataloaderSpec{
 		{Name: "mnist", Src: "s3://bucket/prefix", Dst: "mnist"},
@@ -505,5 +454,25 @@ func TestVolumeMountSources(t *testing.T) {
 
 	if len(got) != 2 || got[0] != "qall-dl-1" || got[1] != "qall-dl-2" {
 		t.Fatalf("volumeMountSources = %v", got)
+	}
+}
+
+func TestUnsupportedOptionHint(t *testing.T) {
+	drift := errors.New(`create qall-dl-1: VolumeDriver.Create: unsupported backend option "s3-not-an-option"`)
+	hint := unsupportedOptionHint(drift)
+	if hint == "" {
+		t.Fatal("expected a targeted hint for an unsupported-option error")
+	}
+	if !strings.Contains(hint, `"s3-not-an-option"`) || !strings.Contains(hint, "upgrade the plugin") {
+		t.Fatalf("unexpected hint: %q", hint)
+	}
+
+	other := errors.New("Error response from daemon: VolumeDriver.Create: didn't find section in config file")
+	if got := unsupportedOptionHint(other); got != "" {
+		t.Fatalf("expected no hint for a non-option error, got %q", got)
+	}
+
+	if got := unsupportedOptionHint(nil); got != "" {
+		t.Fatalf("expected no hint for nil, got %q", got)
 	}
 }

@@ -3,16 +3,13 @@ package runtime
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"net/url"
-	"os"
 	"path/filepath"
 	goruntime "runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -30,20 +27,17 @@ import (
 // plugin name resolved by preflight are the same string.
 const DataloaderPluginDriver = "rclone"
 
-// DefaultHostVolumesRoot is the host directory bind-mounted 1:1 into the
-// daemon (HOST_VOLUMES_ROOT on the SDK side). Dataloader volumes keep their
-// rclone VFS cache under
-// <root>/dataloaders/<workflow_run_id>/<dataloader_name>/cache.
-const DefaultHostVolumesRoot = "/tmp/qall"
-
 // Docker label keys stamped on every daemon-managed dataloader volume so the
-// daemon can find them again (run completion, shutdown reaping) without any
-// in-memory state.
+// daemon can find them again (task/run completion, shutdown reaping) without
+// any in-memory state.
 const (
 	// DataloaderLabelDataloader holds the dataloader name.
 	DataloaderLabelDataloader = "qall.dataloader"
 	// DataloaderLabelWorkflowRunID holds the workflow run the volume belongs to.
 	DataloaderLabelWorkflowRunID = "qall.workflow_run_id"
+	// DataloaderLabelTaskRunID holds the specific task run container the volume
+	// belongs to.
+	DataloaderLabelTaskRunID = "qall.task_run_id"
 	// DataloaderLabelSrcHash holds a short, credential-free digest of the
 	// dataloader source, so a volume created for a different source can be
 	// detected without ever storing the source (which may embed credentials).
@@ -217,10 +211,12 @@ func dataloaderMountTarget(dst string) (string, error) {
 }
 
 // dataloaderVolumeName returns the deterministic Docker volume name for a
-// (workflow_run_id, dataloader_name) pair: "qall-dl-<sha256(runID|name)[:16]>".
-// It is stable across daemon restarts and safe as a Docker object name.
-func dataloaderVolumeName(workflowRunID, name string) string {
-	sum := sha256.Sum256([]byte(workflowRunID + "|" + name))
+// (workflow_run_id, task_run_id, dataloader_name) tuple:
+// "qall-dl-<sha256(workflowRunID|taskRunID|name)[:16]>".
+// Scoping by taskRunID guarantees each task container owns its lifecycle
+// without colliding with sibling tasks in the same workflow run.
+func dataloaderVolumeName(workflowRunID, taskRunID, name string) string {
+	sum := sha256.Sum256([]byte(workflowRunID + "|" + taskRunID + "|" + name))
 	return "qall-dl-" + hex.EncodeToString(sum[:])[:16]
 }
 
@@ -247,29 +243,60 @@ func isRemoteDataloaderSrc(src string) bool {
 	return scheme != "" && scheme != "file"
 }
 
-// dataloaderLocalSources returns the host directories backing the "file://" and
-// bare absolute dataloader sources, so the daemon can bind-mount them read-only
-// into the task container at the same path. It only reads the Src field and
-// never touches credential content. Remote object-storage sources and
-// empty/relative entries yield no mounts.
+// isForbiddenLocalSource blocks bind-mounting the root filesystem, the daemon's
+// secret token directory, or the host Docker socket into a task container.
+func isForbiddenLocalSource(cleanedPath string) bool {
+	if cleanedPath == "/" {
+		return true
+	}
+
+	secretsRoot := filepath.Clean(HostSecretsDir)
+	if cleanedPath == secretsRoot || strings.HasPrefix(cleanedPath, secretsRoot+string(filepath.Separator)) {
+		return true
+	}
+
+	switch cleanedPath {
+	case "/var/run/docker.sock", "/run/docker.sock":
+		return true
+	}
+
+	return false
+}
+
+// extractLocalHostPath turns a non-remote dataloader Src ("file:///path" or
+// "/path") into a cleaned absolute host path, or returns "" if empty/relative.
+func extractLocalHostPath(src string) string {
+	src = strings.TrimSpace(src)
+	if src == "" || isRemoteDataloaderSrc(src) {
+		return ""
+	}
+
+	hostPath := src
+	if strings.HasPrefix(strings.ToLower(src), "file://") {
+		hostPath = src[len("file://"):]
+	}
+
+	hostPath = filepath.Clean(hostPath)
+	if !filepath.IsAbs(hostPath) {
+		return ""
+	}
+
+	return hostPath
+}
+
+// dataloaderLocalSources returns the safe host directories backing the
+// "file://" and bare absolute dataloader sources, so the daemon can bind-mount
+// them read-only into the task container at the same path. It only reads the
+// Src field and never touches credential content. Remote object-storage
+// sources, forbidden host paths, and empty/relative entries yield no mounts.
 func dataloaderLocalSources(specs []object.DataloaderSpec) []string {
 	var sources []string
 
 	seen := make(map[string]bool)
 
 	for _, spec := range specs {
-		src := strings.TrimSpace(spec.Src)
-		if src == "" || isRemoteDataloaderSrc(src) {
-			continue
-		}
-
-		hostPath := src
-		if strings.HasPrefix(strings.ToLower(src), "file://") {
-			hostPath = src[len("file://"):]
-		}
-
-		hostPath = filepath.Clean(hostPath)
-		if !filepath.IsAbs(hostPath) || seen[hostPath] {
+		hostPath := extractLocalHostPath(spec.Src)
+		if hostPath == "" || isForbiddenLocalSource(hostPath) || seen[hostPath] {
 			continue
 		}
 
@@ -329,157 +356,140 @@ func lookupCredential(creds map[string]string, keys ...string) string {
 	return ""
 }
 
-// sanitiseConfigValue strips CR/LF from an rclone config value so a credential
-// cannot inject extra INI keys.
-func sanitiseConfigValue(value string) string {
+// sanitiseOptionValue strips CR/LF from a driver option value so a
+// credential can never smuggle additional structure into an option.
+func sanitiseOptionValue(value string) string {
 	value = strings.ReplaceAll(value, "\r", "")
 	return strings.ReplaceAll(value, "\n", "")
 }
 
-// buildRcloneINIConfig renders a deterministic, single-section rclone
-// configuration. "type" is written first, the remaining keys sorted.
-func buildRcloneINIConfig(section string, values map[string]string) string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		if key == "type" {
-			continue
-		}
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "[%s]\n", section)
-	if backend := values["type"]; backend != "" {
-		fmt.Fprintf(&b, "type = %s\n", sanitiseConfigValue(backend))
-	}
-	for _, key := range keys {
-		fmt.Fprintf(&b, "%s = %s\n", key, sanitiseConfigValue(values[key]))
-	}
-
-	return b.String()
-}
-
-// rcloneConfigForDataloader translates a dataloader spec into the rclone
-// "remote" reference and the base64-encoded rclone configuration handed to the
-// volume plugin as its "config" driver option.
+// rcloneDriverOpts returns the complete set of Docker volume driver options
+// for a dataloader volume, in the rclone plugin's config-less "split form":
+// "type" names the rclone backend, "path" the on-remote path, and every
+// backend parameter is a flat "<backend>-<option>" entry (the contract of
+// cmd/serve/docker of rclone: there is no per-volume rclone.conf section —
+// a "remote" option would be looked up as a section in the plugin's own,
+// empty config file, and "config"/"cache-dir"/"umask" are not plugin options
+// at all).
 //
-// The configuration has a single section named after the backend (s3, gs,
-// azureblob). Each dataloader gets its own volume and therefore its own
-// base64 config, so two dataloaders of the same backend never collide even
-// with different credentials — and the returned remote stays self-describing
-// ("s3:bucket/prefix") and resolvable inside that config.
+// The plugin manages its own VFS cache (below
+// /var/lib/docker-plugins/rclone/cache on the host); the daemon passes no
+// cache directory.
 //
-// Credentials are only ever returned inside configBase64; no error produced
-// here embeds them.
-func rcloneConfigForDataloader(spec object.DataloaderSpec) (remote string, configBase64 string, err error) {
+// Credentials are only ever returned inside the options map; no error
+// produced here embeds them.
+func rcloneDriverOpts(spec object.DataloaderSpec) (map[string]string, error) {
 	src := strings.TrimSpace(spec.Src)
 	if src == "" {
-		return "", "", fmt.Errorf("dataloader %q has an empty source", spec.Name)
+		return nil, fmt.Errorf("dataloader %q has an empty source", spec.Name)
 	}
 
 	parsed, err := url.Parse(src)
 	if err != nil {
 		// url.Error embeds the URL, which may carry credentials: never wrap it.
-		return "", "", fmt.Errorf("dataloader %q has an unparseable source URL", spec.Name)
+		return nil, fmt.Errorf("dataloader %q has an unparseable source URL", spec.Name)
+	}
+
+	if parsed.User != nil {
+		return nil, fmt.Errorf("dataloader %q must pass credentials via the credentials map, not embedded in the source URL", spec.Name)
 	}
 
 	backend, err := rcloneBackendForScheme(parsed.Scheme)
 	if err != nil {
-		return "", "", fmt.Errorf("dataloader %q: %w", spec.Name, err)
+		return nil, fmt.Errorf("dataloader %q: %w", spec.Name, err)
 	}
 
-	// rclone expects "<backend>:<bucket or container>/<prefix>", the path
-	// being the URL host followed by the URL path, without surrounding
+	// The plugin's "path" option is the on-remote path: the URL host
+	// (bucket or container) followed by the URL path, without surrounding
 	// slashes.
 	objectPath := strings.Trim(parsed.Host+"/"+strings.TrimPrefix(parsed.Path, "/"), "/")
 	if objectPath == "" {
-		return "", "", fmt.Errorf("dataloader %q source %q does not name a bucket or container", spec.Name, parsed.Scheme+"://")
+		return nil, fmt.Errorf("dataloader %q source %q does not name a bucket or container", spec.Name, parsed.Scheme+"://")
 	}
 
-	remote = fmt.Sprintf("%s:%s", backend, objectPath)
+	opts := map[string]string{
+		// Backend selection and remote path (split form).
+		"type": backend,
+		"path": objectPath,
+
+		// Synchronous write-through on close() + immediate cache eviction
+		// after upload so host cache state never lingers across containers.
+		"vfs-cache-mode":          "writes",
+		"vfs-write-back":          "0s",
+		"vfs-cache-max-age":       "0s",
+		"vfs-cache-poll-interval": "10s",
+		"vfs-cache-max-size":      "10G",
+
+		// Short metadata TTLs: S3/GCS/Azure do not support ChangeNotify
+		// polling in rclone (poll-interval is ignored on object stores),
+		// so a 1m dir-cache-time serves stale sizes/ETags for 60 seconds.
+		"dir-cache-time": "5s",
+		"attr-timeout":   "1s",
+
+		"read-only":   "false",
+		"allow-other": "true",
+	}
 
 	creds := normalisedCredentials(spec.Credentials)
-	values := map[string]string{"type": backend}
 
 	switch backend {
 	case "s3":
-		// fsspec/s3fs credential names (key, secret, token, endpoint_url,
-		// region) plus the AWS SDK spellings.
+		// Prevent rclone from calling HeadBucket/CreateBucket on first write,
+		// which fails with AccessDenied (EIO) when task credentials only grant
+		// object-level permissions (s3:GetObject / s3:PutObject / s3:ListBucket).
+		opts["s3-no-check-bucket"] = "true"
+
 		if v := lookupCredential(creds, "key", "access_key", "access_key_id", "aws_access_key_id", "access-key-id"); v != "" {
-			values["access_key_id"] = v
+			opts["s3-access-key-id"] = sanitiseOptionValue(v)
 		}
 		if v := lookupCredential(creds, "secret", "secret_key", "secret_access_key", "aws_secret_access_key", "secret-access-key"); v != "" {
-			values["secret_access_key"] = v
+			opts["s3-secret-access-key"] = sanitiseOptionValue(v)
 		}
 		if v := lookupCredential(creds, "token", "session_token", "aws_session_token"); v != "" {
-			values["session_token"] = v
+			opts["s3-session-token"] = sanitiseOptionValue(v)
 		}
 		if v := lookupCredential(creds, "region", "region_name"); v != "" {
-			values["region"] = v
+			opts["s3-region"] = sanitiseOptionValue(v)
 		}
 		if endpoint := lookupCredential(creds, "endpoint_url", "endpoint", "client_kwargs_endpoint_url"); endpoint != "" {
-			values["endpoint"] = endpoint
+			opts["s3-endpoint"] = sanitiseOptionValue(endpoint)
 			// Self-hosted S3 (MinIO, Ceph, ...) is not an AWS endpoint and
 			// usually needs path-style addressing.
-			values["provider"] = "Other"
-			values["force_path_style"] = "true"
+			opts["s3-provider"] = "Other"
+			opts["s3-force-path-style"] = "true"
 		}
 	case "gs":
 		// The fsspec GCS "token" is an OAuth access token: it maps to
-		// rclone's "token" option, not to service_account_file (which expects
-		// a path readable from inside the plugin container).
+		// rclone's "token" option, not to service_account_file (which
+		// expects a path readable from inside the plugin container).
 		if v := lookupCredential(creds, "token", "access_token"); v != "" {
-			values["token"] = v
+			opts["gs-token"] = sanitiseOptionValue(v)
 		}
 		if v := lookupCredential(creds, "project", "project_id"); v != "" {
-			values["project"] = v
+			opts["gs-project-id"] = sanitiseOptionValue(v)
 		}
 		if v := lookupCredential(creds, "key", "client_id"); v != "" {
-			values["client_id"] = v
+			opts["gs-client-id"] = sanitiseOptionValue(v)
 		}
 		if v := lookupCredential(creds, "secret", "client_secret"); v != "" {
-			values["client_secret"] = v
+			opts["gs-client-secret"] = sanitiseOptionValue(v)
 		}
 	case "azureblob":
-		if v := lookupCredential(creds, "account_name", "account", "accountName", "azaccount"); v != "" {
-			values["account"] = v
+		// Note: normalisedCredentials lower-cases every key before lookup.
+		if v := lookupCredential(creds, "account_name", "account", "accountname", "azaccount"); v != "" {
+			opts["azureblob-account"] = sanitiseOptionValue(v)
 		}
-		if v := lookupCredential(creds, "account_key", "key", "account-key"); v != "" {
-			values["key"] = v
+		if v := lookupCredential(creds, "account_key", "accountkey", "key", "account-key"); v != "" {
+			opts["azureblob-key"] = sanitiseOptionValue(v)
 		}
 	}
 
-	ini := buildRcloneINIConfig(backend, values)
-
-	return remote, base64.StdEncoding.EncodeToString([]byte(ini)), nil
+	return opts, nil
 }
 
-// rcloneDriverOpts returns the complete set of Docker volume driver options
-// for a dataloader volume: the rclone remote, its base64 config, a
-// write-through VFS cache bounded to 10G, and the per-(run, dataloader) cache
-// directory so cached blocks survive across tasks of the same run.
-func rcloneDriverOpts(spec object.DataloaderSpec, cacheDir string) (map[string]string, error) {
-	remote, configBase64, err := rcloneConfigForDataloader(spec)
-	if err != nil {
-		return nil, err
-	}
-
-	return map[string]string{
-		"remote":             remote,
-		"config":             configBase64,
-		"vfs-cache-mode":     "writes",
-		"vfs-cache-max-size": "10G",
-		"dir-cache-time":     "1m",
-		"poll-interval":      "15s",
-		"read-only":          "false",
-		"cache-dir":          cacheDir,
-		"umask":              "0022",
-	}, nil
-}
-
-// validateDataloaderName ensures a dataloader name is safe to use as a single
-// path component (it becomes part of the host cache directory).
+// validateDataloaderName ensures a dataloader name is safe to use as a
+// Docker label value and volume identifier (it becomes part of the volume's
+// labels and error messages).
 func validateDataloaderName(name string) error {
 	if name == "" {
 		return fmt.Errorf("dataloader name is required")
@@ -497,37 +507,6 @@ func validateDataloaderName(name string) error {
 	}
 
 	return nil
-}
-
-// dataloaderCacheDir returns the host directory backing the rclone VFS cache of
-// one dataloader: <hostVolumesRoot>/dataloaders/<workflow_run_id>/<name>/cache.
-// Both path components are validated so the cache can never escape the shared
-// host volume root.
-func dataloaderCacheDir(hostVolumesRoot, workflowRunID, name string) (string, error) {
-	if hostVolumesRoot == "" {
-		hostVolumesRoot = DefaultHostVolumesRoot
-	}
-	if err := validateWorkflowRunID(workflowRunID); err != nil {
-		return "", err
-	}
-	if err := validateDataloaderName(name); err != nil {
-		return "", err
-	}
-
-	return filepath.Join(hostVolumesRoot, "dataloaders", workflowRunID, name, "cache"), nil
-}
-
-// dataloaderRunDir returns the host directory holding every dataloader cache
-// directory of a workflow run.
-func dataloaderRunDir(hostVolumesRoot, workflowRunID string) (string, error) {
-	if hostVolumesRoot == "" {
-		hostVolumesRoot = DefaultHostVolumesRoot
-	}
-	if err := validateWorkflowRunID(workflowRunID); err != nil {
-		return "", err
-	}
-
-	return filepath.Join(hostVolumesRoot, "dataloaders", workflowRunID), nil
 }
 
 // dataloaderPluginHint returns the actionable remediation for a missing or
@@ -562,7 +541,8 @@ func normalisePluginArch(arch string) string {
 // remote reference (rclone/docker-volume-rclone).
 func isRclonePlugin(p plugin.Plugin) bool {
 	name := strings.ToLower(p.Name)
-	if name == DataloaderPluginDriver {
+	if name == DataloaderPluginDriver ||
+		strings.HasPrefix(name, DataloaderPluginDriver+":") {
 		return true
 	}
 	if strings.HasPrefix(name, "rclone/docker-volume-rclone") {
@@ -610,7 +590,7 @@ func classifyDataloaderVolumeErr(err error) error {
 
 // isDataloaderDependencyError reports whether a Docker error indicates a
 // missing host dependency (plugin absent/disabled, FUSE unavailable) rather
-// than a generic volume failure.
+// than a generic volume or object-storage failure.
 func isDataloaderDependencyError(err error) bool {
 	if err == nil {
 		return false
@@ -620,7 +600,16 @@ func isDataloaderDependencyError(err error) bool {
 	}
 
 	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{"plugin", "no such plugin", "not found", "fuse"} {
+	for _, needle := range []string{
+		"no such plugin",
+		"plugin not found",
+		"plugin \"rclone\" not found",
+		"plugin rclone not found",
+		"looking up volume plugin",
+		"legacy plugin",
+		"is disabled",
+		"fuse",
+	} {
 		if strings.Contains(msg, needle) {
 			return true
 		}
@@ -684,10 +673,15 @@ func (d *DockerRuntime) ensureRclonePluginAvailable(ctx context.Context) error {
 }
 
 // ensureDataloaderVolume creates (or reuses) the Docker volume backing one
-// dataloader of a workflow run. The per-(run, dataloader) host cache directory
-// is created first — the plugin needs a pre-existing bind/plugin source — and
-// the volume creation is bounded by dataloaderOpTimeout.
-func (d *DockerRuntime) ensureDataloaderVolume(ctx context.Context, workflowRunID string, spec object.DataloaderSpec) (string, error) {
+// dataloader of a task container. Volume creation is bounded by
+// dataloaderOpTimeout. The rclone plugin owns its VFS cache itself; the daemon
+// only manages the volume and its labels.
+func (d *DockerRuntime) ensureDataloaderVolume(
+	ctx context.Context,
+	workflowRunID string,
+	taskRunID string,
+	spec object.DataloaderSpec,
+) (string, error) {
 	hint := dataloaderPluginHint(goruntime.GOARCH)
 	dataloader := spec.Name
 
@@ -695,21 +689,15 @@ func (d *DockerRuntime) ensureDataloaderVolume(ctx context.Context, workflowRunI
 		return "", newDataloaderMountError(dataloader, "volume-create", ErrDataloaderDependencyMissing, hint)
 	}
 
-	volName := dataloaderVolumeName(workflowRunID, spec.Name)
-
-	cacheDir, err := dataloaderCacheDir(d.hostVolumesRoot, workflowRunID, spec.Name)
-	if err != nil {
-		return "", newDataloaderMountError(dataloader, "volume-create", err, "dataloader names and workflow run ids must be safe path components")
+	if err := validateDataloaderName(spec.Name); err != nil {
+		return "", newDataloaderMountError(dataloader, "volume-create", err, "dataloader names must be safe label values")
 	}
 
-	// Bind/plugin volume sources must exist before the plugin mounts them.
-	if err := os.MkdirAll(cacheDir, 0o777); err != nil {
-		return "", newDataloaderMountError(dataloader, "volume-create", fmt.Errorf("failed to create dataloader cache directory %s: %w", cacheDir, err), hint)
-	}
+	volName := dataloaderVolumeName(workflowRunID, taskRunID, spec.Name)
 
-	opts, err := rcloneDriverOpts(spec, cacheDir)
+	opts, err := rcloneDriverOpts(spec)
 	if err != nil {
-		// Never leak credentials: the config option is part of opts.
+		// Never leak credentials: they only ever live inside opts.
 		return "", newDataloaderMountError(dataloader, "volume-create", redactErrorValues(err, credentialValues(spec)...), "check the dataloader source and credentials")
 	}
 
@@ -717,6 +705,9 @@ func (d *DockerRuntime) ensureDataloaderVolume(ctx context.Context, workflowRunI
 		DataloaderLabelDataloader:    spec.Name,
 		DataloaderLabelWorkflowRunID: workflowRunID,
 		DataloaderLabelSrcHash:       dataloaderSrcHash(spec.Src),
+	}
+	if taskRunID != "" {
+		labels[DataloaderLabelTaskRunID] = taskRunID
 	}
 
 	create := func() error {
@@ -743,7 +734,7 @@ func (d *DockerRuntime) ensureDataloaderVolume(ctx context.Context, workflowRunI
 			return "", newDataloaderMountError(
 				dataloader,
 				"volume-create",
-				redactErrorValues(errors.Join(err, removeErr), opts["config"]),
+				redactErrorValues(errors.Join(err, removeErr), credentialValues(spec)...),
 				hint,
 			)
 		}
@@ -752,15 +743,27 @@ func (d *DockerRuntime) ensureDataloaderVolume(ctx context.Context, workflowRunI
 	}
 
 	if err != nil {
+		// Surface option drift between the daemon and the installed plugin
+		// with a targeted hint; everything else keeps the plugin hint.
+		if targeted := unsupportedOptionHint(err); targeted != "" {
+			hint = targeted
+		}
+
 		return "", newDataloaderMountError(
 			dataloader,
 			"volume-create",
-			redactErrorValues(err, append(credentialValues(spec), opts["config"])...),
+			redactErrorValues(err, credentialValues(spec)...),
 			hint,
 		)
 	}
 
-	log.Printf("[Dataloader] Volume %s ready for workflow run %s (dataloader %s)", volName, workflowRunID, spec.Name)
+	log.Printf(
+		"[Dataloader] Volume %s ready for workflow run %s / task run %s (dataloader %s)",
+		volName,
+		workflowRunID,
+		taskRunID,
+		spec.Name,
+	)
 
 	return volName, nil
 }
@@ -777,6 +780,35 @@ func isDataloaderVolumeConflict(err error) bool {
 
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "already exists") && (strings.Contains(msg, "option") || strings.Contains(msg, "different"))
+}
+
+// unsupportedOptionHint returns a targeted hint when the plugin rejects one
+// of the daemon's driver options ("unsupported backend option"), so drift
+// between the daemon's option set and the installed rclone plugin stays
+// diagnosable. It returns "" for every other error.
+func unsupportedOptionHint(err error) string {
+	if err == nil {
+		return ""
+	}
+
+	msg := err.Error()
+	if !strings.Contains(strings.ToLower(msg), "unsupported backend option") {
+		return ""
+	}
+
+	// Quote the rejected option name when the plugin echoes it.
+	option := "one of the volume options"
+	if start := strings.Index(msg, `"`); start >= 0 {
+		rest := msg[start+1:]
+		if end := strings.Index(rest, `"`); end >= 0 {
+			option = "option " + msg[start:start+1+end+1]
+		}
+	}
+
+	return fmt.Sprintf(
+		"the installed rclone Docker volume plugin rejected %s as unsupported; upgrade the plugin (docker plugin upgrade rclone/docker-volume-rclone --grant-all-permissions rclone/docker-volume-rclone) or report it so the daemon's volume options can be corrected",
+		option,
+	)
 }
 
 // credentialValues returns the credential values of a spec, for redaction.
@@ -809,108 +841,138 @@ func (d *DockerRuntime) removeDataloaderVolume(ctx context.Context, volName stri
 	return nil
 }
 
-// removeDataloaderVolumeDir removes the host cache directory of one dataloader
-// (best-effort).
-func removeDataloaderVolumeDir(hostVolumesRoot, workflowRunID, name string) error {
-	cacheDir, err := dataloaderCacheDir(hostVolumesRoot, workflowRunID, name)
-	if err != nil {
-		return err
-	}
-
-	dataloaderDir := filepath.Dir(cacheDir)
-
-	if err := os.RemoveAll(dataloaderDir); err != nil {
-		return fmt.Errorf("failed to remove dataloader cache directory %s: %w", dataloaderDir, err)
-	}
-
-	return nil
-}
-
-// ReapRunDataloaderVolumes removes every dataloader volume (and its host cache
-// directory) belonging to a workflow run. It is used on run completion and on
-// shutdown and is label-driven, so it also cleans up volumes left behind by a
-// previous daemon process.
-func (d *DockerRuntime) ReapRunDataloaderVolumes(ctx context.Context, workflowRunID string) error {
-	if workflowRunID == "" {
+// ReapTaskDataloaderVolumes removes every dataloader volume belonging to a
+// single task run container. Callers may invoke this right after removing an
+// exited task container so volumes do not linger until the entire workflow ends.
+func (d *DockerRuntime) ReapTaskDataloaderVolumes(ctx context.Context, taskRunID string) error {
+	if taskRunID == "" || d.client == nil {
 		return nil
 	}
 
 	var errs []error
 
-	if d.client != nil {
-		opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
+	opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
+	defer cancel()
 
-		filters := make(client.Filters).Add("label", DataloaderLabelWorkflowRunID+"="+workflowRunID)
+	filters := make(client.Filters).Add("label", DataloaderLabelTaskRunID+"="+taskRunID)
 
-		volumes, err := d.client.VolumeList(opCtx, client.VolumeListOptions{Filters: filters})
-		cancel()
-
-		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to list dataloader volumes of workflow run %s: %w", workflowRunID, err))
-		} else {
-			for _, volume := range volumes.Items {
-				if err := d.removeDataloaderVolume(ctx, volume.Name); err != nil {
-					errs = append(errs, err)
-					continue
-				}
-
-				name := volume.Labels[DataloaderLabelDataloader]
-				if name == "" {
-					continue
-				}
-				if err := removeDataloaderVolumeDir(d.hostVolumesRoot, workflowRunID, name); err != nil {
-					errs = append(errs, err)
-				}
-
-				log.Printf("[Dataloader] Reaped volume %s of workflow run %s", volume.Name, workflowRunID)
-			}
-		}
+	volumes, err := d.client.VolumeList(opCtx, client.VolumeListOptions{Filters: filters})
+	if err != nil {
+		return fmt.Errorf("failed to list dataloader volumes of task run %s: %w", taskRunID, err)
 	}
 
-	// Sweep whatever is left in the run's host directory (empty volumes were
-	// already removed above; this drops the now-empty parent directories).
-	if runDir, err := dataloaderRunDir(d.hostVolumesRoot, workflowRunID); err == nil {
-		if err := os.RemoveAll(runDir); err != nil {
-			errs = append(errs, fmt.Errorf("failed to remove dataloader directory %s: %w", runDir, err))
+	for _, volume := range volumes.Items {
+		if err := d.removeDataloaderVolume(ctx, volume.Name); err != nil {
+			errs = append(errs, err)
+			continue
 		}
+
+		log.Printf("[Dataloader] Reaped volume %s of task run %s", volume.Name, taskRunID)
+	}
+
+	return errors.Join(errs...)
+}
+
+// ReapRunDataloaderVolumes removes every dataloader volume belonging to a
+// workflow run (across all task containers in that run). It is used on run
+// completion and on shutdown and is label-driven, so it also cleans up volumes
+// left behind by a previous daemon process.
+func (d *DockerRuntime) ReapRunDataloaderVolumes(ctx context.Context, workflowRunID string) error {
+	if workflowRunID == "" || d.client == nil {
+		return nil
+	}
+
+	var errs []error
+
+	opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
+	defer cancel()
+
+	filters := make(client.Filters).Add("label", DataloaderLabelWorkflowRunID+"="+workflowRunID)
+
+	volumes, err := d.client.VolumeList(opCtx, client.VolumeListOptions{Filters: filters})
+	if err != nil {
+		return fmt.Errorf("failed to list dataloader volumes of workflow run %s: %w", workflowRunID, err)
+	}
+
+	for _, volume := range volumes.Items {
+		if err := d.removeDataloaderVolume(ctx, volume.Name); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		log.Printf("[Dataloader] Reaped volume %s of workflow run %s", volume.Name, workflowRunID)
 	}
 
 	return errors.Join(errs...)
 }
 
 // RemoveDataloaderVolumes removes the named dataloader volumes of a workflow
-// run plus their host cache directories. Removal is best-effort: errors are
-// aggregated so one stuck volume does not keep the others alive.
+// run across any task containers that created them. Because volume names are
+// scoped per task run, volumes are resolved via Docker labels. Removal is
+// best-effort: errors are aggregated so one stuck volume does not keep the
+// others alive.
 func (d *DockerRuntime) RemoveDataloaderVolumes(ctx context.Context, workflowRunID string, names []string) error {
-	if len(names) == 0 {
+	if len(names) == 0 || workflowRunID == "" || d.client == nil {
 		return nil
+	}
+
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name != "" {
+			wanted[name] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
+	defer cancel()
+
+	filters := make(client.Filters).Add("label", DataloaderLabelWorkflowRunID+"="+workflowRunID)
+
+	volumes, err := d.client.VolumeList(opCtx, client.VolumeListOptions{Filters: filters})
+	if err != nil {
+		return fmt.Errorf("failed to list dataloader volumes of workflow run %s: %w", workflowRunID, err)
 	}
 
 	var errs []error
 
-	for _, name := range names {
-		volName := dataloaderVolumeName(workflowRunID, name)
-
-		if err := d.removeDataloaderVolume(ctx, volName); err != nil {
-			errs = append(errs, err)
-		}
-		if err := removeDataloaderVolumeDir(d.hostVolumesRoot, workflowRunID, name); err != nil {
-			errs = append(errs, err)
+	for _, volume := range volumes.Items {
+		dlName := volume.Labels[DataloaderLabelDataloader]
+		if !wanted[dlName] {
+			continue
 		}
 
-		log.Printf("[Dataloader] Removed volume %s of workflow run %s (dataloader %s)", volName, workflowRunID, name)
+		if err := d.removeDataloaderVolume(ctx, volume.Name); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		log.Printf(
+			"[Dataloader] Removed volume %s of workflow run %s (dataloader %s)",
+			volume.Name,
+			workflowRunID,
+			dlName,
+		)
 	}
 
 	return errors.Join(errs...)
 }
 
 // dataloaderMounts turns the dataloader specs of a task into container mounts:
-// one rclone-backed Docker volume per remote dataloader, mounted read-write at
-// "/"+dst, and a read-only bind mount per file:// / bare absolute source.
+// one rclone-backed Docker volume per remote dataloader (scoped to this task
+// container), mounted read-write at "/"+dst, and a read-only bind mount per
+// safe file:// / bare absolute source.
 //
 // Volumes created by a failing call are removed again (reverse order) so a
 // partially provisioned task never leaks a volume.
-func (d *DockerRuntime) dataloaderMounts(ctx context.Context, workflowRunID string, specs []object.DataloaderSpec) ([]mount.Mount, error) {
+func (d *DockerRuntime) dataloaderMounts(
+	ctx context.Context,
+	workflowRunID string,
+	taskRunID string,
+	specs []object.DataloaderSpec,
+) ([]mount.Mount, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
@@ -919,7 +981,15 @@ func (d *DockerRuntime) dataloaderMounts(ctx context.Context, workflowRunID stri
 	for _, spec := range specs {
 		if isRemoteDataloaderSrc(spec.Src) {
 			hasRemote = true
-			break
+			continue
+		}
+		if hostPath := extractLocalHostPath(spec.Src); hostPath != "" && isForbiddenLocalSource(hostPath) {
+			return nil, newDataloaderMountError(
+				spec.Name,
+				"mount-source",
+				fmt.Errorf("local dataloader path %q is restricted by the daemon", hostPath),
+				"point file:// dataloaders to a non-system data directory",
+			)
 		}
 	}
 
@@ -955,14 +1025,14 @@ func (d *DockerRuntime) dataloaderMounts(ctx context.Context, workflowRunID stri
 			return nil, newDataloaderMountError(spec.Name, "mount-target", err, "choose a dst that is a relative sub-directory, e.g. \"my_bucket\" or \"data/mnist\"")
 		}
 
-		volName := dataloaderVolumeName(workflowRunID, spec.Name)
+		volName := dataloaderVolumeName(workflowRunID, taskRunID, spec.Name)
 		key := volName + "|" + target
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
 
-		if _, err := d.ensureDataloaderVolume(ctx, workflowRunID, spec); err != nil {
+		if _, err := d.ensureDataloaderVolume(ctx, workflowRunID, taskRunID, spec); err != nil {
 			cleanup()
 			return nil, err
 		}

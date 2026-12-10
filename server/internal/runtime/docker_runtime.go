@@ -30,20 +30,13 @@ import (
 type Options struct {
 	DaemonAddr     string
 	DaemonGrpcPort string
-	// HostVolumesRoot is the host directory shared 1:1 with the daemon
-	// (HOST_VOLUMES_ROOT on the SDK side). Dataloader volumes keep their
-	// rclone VFS cache below it. Empty defaults to DefaultHostVolumesRoot.
-	HostVolumesRoot string
 }
 
 type DockerRuntime struct {
 	client      *client.Client
 	daemonAddr  string // full "host:port" endpoint used by task/worker containers
 	networkName string
-	// hostVolumesRoot backs the per-(workflow run, dataloader) rclone VFS
-	// cache directories created for dataloader volumes.
-	hostVolumesRoot string
-	buildGroup      singleflight.Group
+	buildGroup  singleflight.Group
 }
 
 const HostSecretsDir = "/tmp/qall-secrets"
@@ -81,6 +74,30 @@ func validateWorkflowRunID(id string) error {
 		}
 	}
 	return nil
+}
+
+// validateSimpleToken rejects whitespace and control characters in Dockerfile
+// tokens like baseImageName and qallVersion so they cannot inject instructions.
+func validateSimpleToken(field, val string, allowEmpty bool) error {
+	if val == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	for _, r := range val {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%s %q must not contain whitespace or control characters", field, val)
+		}
+	}
+	return nil
+}
+
+// shellQuoteSingle wraps value in POSIX single quotes ('...'), escaping any
+// embedded single quote as '\”. Inside POSIX sh single quotes, characters
+// such as >=, <, $, `, ;, | and & are completely literal.
+func shellQuoteSingle(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 func NewDockerRuntime(ctx context.Context, opts Options) (*DockerRuntime, error) {
@@ -149,16 +166,10 @@ func NewDockerRuntime(ctx context.Context, opts Options) (*DockerRuntime, error)
 		grpcPort = "50053"
 	}
 
-	hostVolumesRoot := opts.HostVolumesRoot
-	if hostVolumesRoot == "" {
-		hostVolumesRoot = DefaultHostVolumesRoot
-	}
-
 	return &DockerRuntime{
-		client:          cli,
-		daemonAddr:      fmt.Sprintf("%s:%s", daemonAddr, grpcPort),
-		networkName:     networkName,
-		hostVolumesRoot: hostVolumesRoot,
+		client:      cli,
+		daemonAddr:  fmt.Sprintf("%s:%s", daemonAddr, grpcPort),
+		networkName: networkName,
 	}, nil
 }
 
@@ -216,6 +227,16 @@ func (d *DockerRuntime) CreateImage(
 	qallVersion string,
 	requirements []string,
 ) (string, error) {
+	baseImageName = strings.TrimSpace(baseImageName)
+	qallVersion = strings.TrimSpace(qallVersion)
+
+	if err := validateSimpleToken("base image name", baseImageName, false); err != nil {
+		return "", err
+	}
+	if err := validateSimpleToken("qall version", qallVersion, true); err != nil {
+		return "", err
+	}
+
 	qallSource := strings.TrimSpace(os.Getenv("QALL_DEV_DIR"))
 
 	hashInput := fmt.Sprintf(
@@ -261,60 +282,21 @@ func (d *DockerRuntime) CreateImage(
 			requirements,
 		)
 
-		var dockerfile strings.Builder
-
-		// dockerfile.WriteString(fmt.Sprintf("FROM %s AS qall-base\n", qallBaseImage))
-		dockerfile.WriteString(fmt.Sprintf("FROM %s\n", baseImageName))
-		dockerfile.WriteString("WORKDIR /qall-workspace\n")
-		dockerfile.WriteString("RUN apt-get update && apt-get install -y curl ca-certificates && rm -rf /var/lib/apt/lists/*\n")
-		dockerfile.WriteString("ADD https://astral.sh/uv/install.sh /uv-install.sh\n")
-		dockerfile.WriteString("RUN sh /uv-install.sh && rm /uv-install.sh\n")
-		dockerfile.WriteString("ENV PATH=\"/root/.local/bin:$PATH\"\n")
-
-		toolInstall := ""
+		dockerfile := taskImageDockerfile(baseImageName, qallVersion, qallSource, requirements)
 
 		if qallSource != "" {
 			log.Printf(
-				"[Docker-Build] Installing qall from local dev dir %s",
+				"[Docker-Build] Installing qall from local dev dir %s (lockfile-constrained)",
 				qallSource,
 			)
-			dockerfile.WriteString("COPY qall /qall-workspace/qall\n")
-			toolInstall = "RUN uv tool install /qall-workspace/qall --python 3.13"
 		} else {
 			log.Printf(
-				"[Docker-Build] Installing qall%s from PyPI",
-				qallVersionArg(qallVersion),
-			)
-			toolInstall = fmt.Sprintf(
-				"RUN uv tool install qall%s --python 3.13",
+				"[Docker-Build] Installing qall%s from PyPI (unpinned: no lockfile is available on this path)",
 				qallVersionArg(qallVersion),
 			)
 		}
 
-		if len(requirements) > 0 {
-			// Strip newlines to prevent basic Dockerfile instruction injection,
-			// then fold each requirement into the tool install as a --with dep,
-			// so per-task packages land in the same interpreter that later runs
-			// `qall task run` (the uv tool venv), not the base image's system
-			// python — otherwise the task subprocess cannot import them.
-
-			// Temporary fix to allow the import and use of opencv in an example workflow
-			dockerfile.WriteString("RUN apt-get update && apt-get install -y libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*\n")
-
-			for _, reqGroup := range requirements {
-				safeRequirements := strings.ReplaceAll(reqGroup, "\n", " ")
-				safeRequirements = strings.ReplaceAll(safeRequirements, "\r", "")
-
-				for _, req := range strings.Fields(safeRequirements) {
-					toolInstall += fmt.Sprintf(" --with %s", req)
-				}
-			}
-		}
-
-		dockerfile.WriteString("RUN uv python install 3.13\n")
-		dockerfile.WriteString(toolInstall + "\n")
-
-		buildCtx, err := createBuildContext(dockerfile.String(), qallSource)
+		buildCtx, err := createBuildContext(dockerfile, qallSource)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create build context: %w", err)
 		}
@@ -345,6 +327,76 @@ func (d *DockerRuntime) CreateImage(
 	return imageTag, nil
 }
 
+// taskImageDockerfile renders the Dockerfile of a task/worker image.
+//
+// In the dev-dir branch (QALL_DEV_DIR), the SDK's locked dependency set is
+// exported from its uv.lock and used as install constraints, so the image
+// resolves exactly the locked versions instead of floating to the latest
+// PyPI releases at build time. Unpinned drift already broke task containers
+// twice: py-cid 0.6.0 changed CID stringification and qall-daemon-client
+// 0.1.14 changed a protobuf field type, while the client-side environments
+// stayed on the lock — task verification then failed against every block
+// written by the client.
+//
+// The PyPI branch has no lockfile to source constraints from and stays
+// floating by design; the --with requirements are user-specified per-task
+// extras and float as well.
+func taskImageDockerfile(baseImageName, qallVersion, qallSource string, requirements []string) string {
+	var dockerfile strings.Builder
+
+	dockerfile.WriteString(fmt.Sprintf("FROM %s\n", baseImageName))
+	dockerfile.WriteString("WORKDIR /qall-workspace\n")
+	dockerfile.WriteString("RUN apt-get update && apt-get install -y curl ca-certificates && rm -rf /var/lib/apt/lists/*\n")
+	dockerfile.WriteString("ADD https://astral.sh/uv/install.sh /uv-install.sh\n")
+	dockerfile.WriteString("RUN sh /uv-install.sh && rm /uv-install.sh\n")
+	dockerfile.WriteString("ENV PATH=\"/root/.local/bin:$PATH\"\n")
+
+	toolInstall := ""
+
+	if qallSource != "" {
+		dockerfile.WriteString("COPY qall /qall-workspace/qall\n")
+		dockerfile.WriteString(
+			"RUN uv export --project /qall-workspace/qall --frozen --format requirements-txt" +
+				" --no-hashes --no-dev --no-emit-workspace > /qall-constraints.txt\n",
+		)
+		toolInstall = "RUN uv tool install /qall-workspace/qall --python 3.13 --constraints /qall-constraints.txt"
+	} else {
+		toolInstall = fmt.Sprintf(
+			"RUN uv tool install %s --python 3.13",
+			shellQuoteSingle("qall"+qallVersionArg(qallVersion)),
+		)
+	}
+
+	var quotedReqs []string
+	for _, reqGroup := range requirements {
+		safeRequirements := strings.ReplaceAll(reqGroup, "\n", " ")
+		safeRequirements = strings.ReplaceAll(safeRequirements, "\r", " ")
+
+		for _, req := range strings.Fields(safeRequirements) {
+			quotedReqs = append(quotedReqs, shellQuoteSingle(req))
+		}
+	}
+
+	if len(quotedReqs) > 0 {
+		// Fold each single-quoted requirement into the tool install as a
+		// --with dep so per-task packages land in the uv tool venv and PEP 508
+		// operators (>=, <, !=) cannot be parsed as shell redirections or
+		// injections.
+
+		// Temporary fix to allow the import and use of opencv in an example workflow
+		dockerfile.WriteString("RUN apt-get update && apt-get install -y libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*\n")
+
+		for _, qReq := range quotedReqs {
+			toolInstall += " --with " + qReq
+		}
+	}
+
+	dockerfile.WriteString("RUN uv python install 3.13\n")
+	dockerfile.WriteString(toolInstall + "\n")
+
+	return dockerfile.String()
+}
+
 func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args object.TaskRuntimeArgs) (string, error) {
 	if err := os.MkdirAll(HostSecretsDir, 0700); err != nil {
 		return "", fmt.Errorf("failed to create secrets directory: %w", err)
@@ -354,13 +406,13 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 	tokenPath := filepath.Join(HostSecretsDir, tokenFilename)
 
 	if err := os.WriteFile(tokenPath, []byte(args.Token), 0400); err != nil {
-		return "", fmt.Errorf("failed to write token to RAM: %w", err)
+		return "", fmt.Errorf("failed to write token file: %w", err)
 	}
 
 	hasDataloaders := len(args.Dataloaders) > 0
 
 	cleanupSecrets := func() {
-		os.Remove(tokenPath)
+		_ = os.Remove(tokenPath)
 	}
 
 	workerRegistryDir := "/registry"
@@ -407,15 +459,15 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 	}
 
 	// Dataloaders are real kernel mounts: remote object-storage sources get a
-	// dynamically created Docker volume backed by the rclone volume plugin,
-	// mounted read-write at "/"+dst (dst="my_bucket" -> /my_bucket). file://
-	// and bare absolute sources stay plain read-only bind mounts. Every
+	// dynamically created per-task Docker volume backed by the rclone volume
+	// plugin, mounted read-write at "/"+dst (dst="my_bucket" -> /my_bucket).
+	// file:// and bare absolute sources stay plain read-only bind mounts. Every
 	// volume created here is rolled back if the container cannot be created or
 	// started, so a failed task never leaks a volume.
 	var dataloaderVolumes []string
 
 	if hasDataloaders {
-		dataloaderMounts, err := d.dataloaderMounts(ctx, args.WorkflowRunId, args.Dataloaders)
+		dataloaderMounts, err := d.dataloaderMounts(ctx, args.WorkflowRunId, args.TaskRunId, args.Dataloaders)
 		if err != nil {
 			cleanupSecrets()
 			return "", err
@@ -475,6 +527,10 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 
 	if _, err := d.client.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		cleanupSecrets()
+		// Remove the unstarted container before rolling back its volumes;
+		// otherwise Docker keeps mount references and rejects VolumeRemove
+		// with 409 Conflict ("volume is in use").
+		d.removeContainerBestEffort(ctx, resp.ID)
 		d.removeDataloaderVolumesBestEffort(ctx, dataloaderVolumes)
 
 		if dlErr := containerDataloaderError("container-start", err, dataloaderVolumes); dlErr != nil {
@@ -498,12 +554,11 @@ func (d *DockerRuntime) StartWorker(ctx context.Context, imageTag string, args o
 	tokenPath := filepath.Join(HostSecretsDir, tokenFilename)
 
 	if err := os.WriteFile(tokenPath, []byte(args.Token), 0400); err != nil {
-		return "", fmt.Errorf("failed to write token to RAM: %w", err)
+		return "", fmt.Errorf("failed to write token file: %w", err)
 	}
 
 	workerRegistryDir := "/registry"
 	workerTokenPath := "/run/secrets/qall_token"
-	// workerSandboxDir := "/tmp/unifs"
 
 	mounts := []mount.Mount{
 		{
@@ -518,12 +573,6 @@ func (d *DockerRuntime) StartWorker(ctx context.Context, imageTag string, args o
 			Target:   workerTokenPath,
 			ReadOnly: true,
 		},
-		// {
-		// 	Type:     mount.TypeBind,
-		// 	Source:   HostSandboxDir,
-		// 	Target:   workerSandboxDir,
-		// 	ReadOnly: false,
-		// },
 	}
 
 	cmd := []string{
@@ -535,30 +584,32 @@ func (d *DockerRuntime) StartWorker(ctx context.Context, imageTag string, args o
 
 	containerName := args.Name
 
-	envVariables := []string{
+	// Place user-supplied environment variables first so reserved runtime
+	// variables below always win in case of duplicate keys.
+	envVariables := make([]string, 0, len(args.EnvironmentVariables)+4)
+	for key, value := range args.EnvironmentVariables {
+		key = strings.TrimSpace(key)
+		if key == "" || strings.ContainsAny(key, "=\r\n") {
+			continue
+		}
+		value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
+		envVariables = append(envVariables, fmt.Sprintf("%s=%s", key, value))
+	}
+
+	envVariables = append(
+		envVariables,
 		"PYTHONUNBUFFERED=1",
 		fmt.Sprintf("TASK_RUN_ID=%s", args.TaskRunId),
 		fmt.Sprintf("QALL_TOKEN_PATH=%s", workerTokenPath),
-		fmt.Sprintf("QALL_DAEMON_ADDRESS=%s:50053", d.daemonAddr),
-	}
-
-	if args.EnvironmentVariables != nil {
-		for key, value := range args.EnvironmentVariables {
-			envVariables = append(envVariables, fmt.Sprintf("%s=%s", key, value))
-		}
-	}
+		fmt.Sprintf("QALL_DAEMON_ADDRESS=%s", d.daemonAddr),
+	)
 
 	resp, err := d.client.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: containerName,
 		Config: &container.Config{
 			Image: imageTag,
-			Env: []string{
-				"PYTHONUNBUFFERED=1",
-				fmt.Sprintf("TASK_RUN_ID=%s", args.TaskRunId),
-				fmt.Sprintf("QALL_TOKEN_PATH=%s", workerTokenPath),
-				fmt.Sprintf("QALL_DAEMON_ADDRESS=%s", d.daemonAddr),
-			},
-			Cmd: cmd,
+			Env:   envVariables,
+			Cmd:   cmd,
 		},
 		HostConfig: &container.HostConfig{
 			Mounts:      mounts,
@@ -567,14 +618,13 @@ func (d *DockerRuntime) StartWorker(ctx context.Context, imageTag string, args o
 	})
 
 	if err != nil {
-		// Clean up token if container creation fails
-		os.Remove(tokenPath)
+		_ = os.Remove(tokenPath)
 		return "", fmt.Errorf("failed to create worker container: %w", err)
 	}
 
 	if _, err := d.client.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
-		// Clean up token if container startup fails
-		os.Remove(tokenPath)
+		_ = os.Remove(tokenPath)
+		d.removeContainerBestEffort(ctx, resp.ID)
 		return "", fmt.Errorf("failed to start worker container: %w", err)
 	}
 
@@ -840,6 +890,21 @@ func qallVersionArg(qallVersion string) string {
 	return fmt.Sprintf("==%s", qallVersion)
 }
 
+// removeContainerBestEffort force-removes a container that failed to start so
+// neither the dead container nor its volume mount references are leaked.
+func (d *DockerRuntime) removeContainerBestEffort(ctx context.Context, containerID string) {
+	if d.client == nil || containerID == "" {
+		return
+	}
+
+	opCtx, cancel := context.WithTimeout(context.Background(), dataloaderOpTimeout)
+	defer cancel()
+
+	if _, err := d.client.ContainerRemove(opCtx, containerID, client.ContainerRemoveOptions{Force: true}); err != nil && !errdefs.IsNotFound(err) {
+		log.Printf("[Docker] Failed to remove unstarted container %s: %v", containerID, err)
+	}
+}
+
 // removeDataloaderVolumesBestEffort removes the volumes a task created when the
 // container fails to be created or started. Failures are only logged: the run's
 // reaper sweeps leftovers anyway.
@@ -849,4 +914,51 @@ func (d *DockerRuntime) removeDataloaderVolumesBestEffort(ctx context.Context, v
 			log.Printf("[Dataloader] Failed to roll back volume %s: %v", volName, err)
 		}
 	}
+}
+
+// Remove deletes a container so Docker releases its volume references and
+// dataloader volumes can be reaped. A missing container is not an error.
+func (d *DockerRuntime) Remove(ctx context.Context, containerID string) error {
+	if d.client == nil || containerID == "" {
+		return nil
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
+	defer cancel()
+
+	if _, err := d.client.ContainerRemove(
+		opCtx,
+		containerID,
+		client.ContainerRemoveOptions{Force: true},
+	); err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to remove container %s: %w", containerID, err)
+	}
+
+	return nil
+}
+
+// FinalizeTask cleans up a finished task container and its per-task resources.
+//
+//   - On success (succeeded == true): removes the container, deletes its token
+//     file, and reaps its dataloader volumes immediately.
+//   - On failure (succeeded == false): keeps the container (and its volumes)
+//     intact on the host so you can inspect it with `docker logs`.
+func (d *DockerRuntime) FinalizeTask(ctx context.Context, containerID, taskRunID string, succeeded bool) error {
+	if !succeeded {
+		log.Printf("[Docker-Task] Keeping failed container %s (task %s) for debugging", containerID, taskRunID)
+		return nil
+	}
+
+	if err := d.Remove(ctx, containerID); err != nil {
+		return err
+	}
+
+	if taskRunID != "" {
+		_ = os.Remove(filepath.Join(HostSecretsDir, fmt.Sprintf("%s.token", taskRunID)))
+	}
+
+	return d.ReapTaskDataloaderVolumes(ctx, taskRunID)
 }

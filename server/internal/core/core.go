@@ -30,6 +30,13 @@ type dataloaderVolumeRuntime interface {
 	ReapRunDataloaderVolumes(ctx context.Context, workflowRunID string) error
 }
 
+// taskFinalizerRuntime is the optional runtime contract for cleaning up
+// finished task containers (removing successful containers so their
+// dataloader volumes can be reaped, while keeping failed ones for debugging).
+type taskFinalizerRuntime interface {
+	FinalizeTask(ctx context.Context, containerID, taskRunID string, succeeded bool) error
+}
+
 type DaemonCore struct {
 	registry             registry.RegistryProvider
 	hostBlockRegistryDir string
@@ -100,6 +107,20 @@ func (e *DaemonCore) removeDataloaderVolumes(ctx context.Context, workflowRunID 
 
 	if err := volumeRuntime.RemoveDataloaderVolumes(ctx, workflowRunID, names); err != nil {
 		log.Printf("[Dataloader] Failed to remove dataloader volumes %v of workflow run %s: %v", names, workflowRunID, err)
+	}
+}
+
+// finalizeTaskContainer removes a successful task container (along with its
+// token file and per-task dataloader volumes) while leaving failed containers
+// intact for `docker logs` debugging.
+func (e *DaemonCore) finalizeTaskContainer(ctx context.Context, containerID, taskRunID string, succeeded bool) {
+	finalizer, ok := e.runtime.(taskFinalizerRuntime)
+	if !ok {
+		return
+	}
+
+	if err := finalizer.FinalizeTask(ctx, containerID, taskRunID, succeeded); err != nil {
+		log.Printf("[Dataloader] Failed to finalize task container %s (task %s): %v", containerID, taskRunID, err)
 	}
 }
 
