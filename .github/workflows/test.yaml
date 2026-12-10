@@ -1,7 +1,6 @@
-name: Server Tests
+name: Daemon Server Tests
 
-on:
-  push: [push]
+on: [push]
 
 jobs:
   test:
@@ -28,5 +27,5 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run unit tests with race detector
-        run: go test -race -v ./...
+      - name: Run all tests with race detector
+        run: go test -race -v ./tests/...

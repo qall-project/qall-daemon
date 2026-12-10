@@ -232,7 +232,7 @@ func TestRunTask_RollsBackWorkerAndStoreOnTaskStartFailure(t *testing.T) {
 	}
 }
 
-func TestPrebuildWorkflowImages_DeduplicatesAndBuildsConcurrently(t *testing.T) {
+func TestPrebuildWorkflowImages_DeduplicatesAndBuildsConcurrently_2(t *testing.T) {
 	reg := &memoryBlockRegistry{
 		blocks: map[string][]byte{
 			"t1": mustJSON(t, object.TaskPayload{Image: "python:3.11-slim"}),

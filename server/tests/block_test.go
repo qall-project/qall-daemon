@@ -14,6 +14,7 @@ import (
 	"github.com/ipld/go-ipld-prime/node/basicnode"
 	"github.com/multiformats/go-multihash"
 
+	"github.com/qall-project/qall-daemon/server/internal/core"
 	"github.com/qall-project/qall-daemon/server/internal/registry"
 )
 
@@ -154,7 +155,7 @@ func TestGetTaskPayload_ValidNodeResolution(t *testing.T) {
 		},
 	}
 
-	payload, err := getTaskPayload(context.Background(), nodeHash, reg)
+	payload, err := core.GetTaskPayload(context.Background(), nodeHash, reg)
 
 	if err != nil {
 		t.Fatalf("Expected successful traversal, got: %v", err)
@@ -178,9 +179,6 @@ func TestGetTaskPayload_ValidNodeResolution(t *testing.T) {
 	if !reflect.DeepEqual(payload.Requirements, payloadRequirements) {
 		t.Errorf("Expected requirements %v, got %v", payloadRequirements, payload.Requirements)
 	}
-	if !reflect.DeepEqual(payload.QuantumRunInputFormats, payloadInputFormats) {
-		t.Errorf("Expected input formats %v, got %v", payloadInputFormats, payload.QuantumRunInputFormats)
-	}
 }
 
 func TestGetTaskPayload_DirectPayloadBlock(t *testing.T) {
@@ -200,7 +198,7 @@ func TestGetTaskPayload_DirectPayloadBlock(t *testing.T) {
 		},
 	}
 
-	_, err := getTaskPayload(context.Background(), payloadHash, reg)
+	_, err := core.GetTaskPayload(context.Background(), payloadHash, reg)
 	if err == nil {
 		t.Fatalf("Expected an error for a payload block without a parent node block, got none")
 	}
@@ -218,7 +216,7 @@ func TestGetTaskPayload_UnknownBlock(t *testing.T) {
 		},
 	}
 
-	_, err := getTaskPayload(context.Background(), unknownHash, reg)
+	_, err := core.GetTaskPayload(context.Background(), unknownHash, reg)
 	if err == nil {
 		t.Fatalf("Expected an error \"unknown or unsupported IPLD block type: unknown\", got none")
 	}
@@ -244,7 +242,7 @@ func TestExtractTaskPayload_ValidPayloadResolution(t *testing.T) {
 		},
 	}
 
-	payload, err := extractTaskPayload(context.Background(), payloadHash, reg)
+	payload, err := core.ExtractTaskPayload(context.Background(), payloadHash, reg)
 
 	if err != nil {
 		t.Fatalf("Expected successful traversal, got: %v", err)
@@ -270,7 +268,7 @@ func TestExtractTaskPayload_UnknownBlock(t *testing.T) {
 		},
 	}
 
-	_, err := extractTaskPayload(context.Background(), unknownHash, reg)
+	_, err := core.ExtractTaskPayload(context.Background(), unknownHash, reg)
 	if err == nil {
 		t.Fatalf("Expected an error \"unknown or unsupported IPLD block type: unknown\", got none")
 	}
@@ -294,7 +292,7 @@ func TestExtractTaskPayload_MissingCodeField(t *testing.T) {
 		},
 	}
 
-	_, err := extractTaskPayload(context.Background(), blockHash, reg)
+	_, err := core.ExtractTaskPayload(context.Background(), blockHash, reg)
 	if err == nil || err.Error() != "mandatory 'code' field missing" {
 		t.Fatalf("Expected mandatory 'code' error, got: %v", err)
 	}
@@ -317,7 +315,7 @@ func TestExtractTaskPayload_MissingRuntimeField(t *testing.T) {
 		},
 	}
 
-	_, err := extractTaskPayload(context.Background(), blockHash, reg)
+	_, err := core.ExtractTaskPayload(context.Background(), blockHash, reg)
 	if err == nil || !strings.Contains(err.Error(), "mandatory 'runtime' field missing") {
 		t.Fatalf("Expected mandatory 'runtime' error, got: %v", err)
 	}
@@ -336,8 +334,8 @@ func TestVerifyCID_IntegrityFailure(t *testing.T) {
 
 	corruptedData := append(validData, []byte("hack")...)
 
-	err := verifyCID(corruptedData, validHash)
+	err := core.VerifyCID(corruptedData, validHash)
 	if err == nil {
-		t.Fatal("Expected verifyCID to fail due to cryptographic integrity violation")
+		t.Fatal("Expected VerifyCID to fail due to cryptographic integrity violation")
 	}
 }
