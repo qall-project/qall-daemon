@@ -193,6 +193,19 @@ func normalizeDst(dst string) (string, error) {
 	return norm, nil
 }
 
+// reservedDataloaderTargets are container paths owned by the daemon or by the
+// kernel. A dataloader mounted there would shadow the task sandbox, the block
+// registry or the secrets file, so they are refused as mount targets.
+var reservedDataloaderTargets = map[string]bool{
+	"/workdir":     true, // per-workflow-run shared filesystem (unifs)
+	"/registry":    true, // read-only block registry
+	"/run":         true, // daemon secrets live under /run/secrets/...
+	"/run/secrets": true,
+	"/proc":        true,
+	"/sys":         true,
+	"/dev":         true,
+}
+
 // dataloaderMountTarget returns the absolute path a dataloader is mounted at
 // inside the task container: "/" + normalizeDst(dst) ("my_bucket" ->
 // "/my_bucket").
@@ -205,6 +218,10 @@ func dataloaderMountTarget(dst string) (string, error) {
 	target := "/" + norm
 	if target == "/" {
 		return "", fmt.Errorf("dataloader dst %q must point to a sub-directory, not the root", dst)
+	}
+
+	if reservedDataloaderTargets[target] {
+		return "", fmt.Errorf("dataloader dst %q maps to the reserved container path %q", dst, target)
 	}
 
 	return target, nil
@@ -284,27 +301,60 @@ func extractLocalHostPath(src string) string {
 	return hostPath
 }
 
-// dataloaderLocalSources returns the safe host directories backing the
-// "file://" and bare absolute dataloader sources, so the daemon can bind-mount
-// them read-only into the task container at the same path. It only reads the
-// Src field and never touches credential content. Remote object-storage
-// sources, forbidden host paths, and empty/relative entries yield no mounts.
-func dataloaderLocalSources(specs []object.DataloaderSpec) []string {
-	var sources []string
+// localDataloaderMount is one read-only bind mount backing a "file://" or bare
+// absolute dataloader: the host directory to expose and the container path it
+// is mounted at ("/"+dst, the same contract as remote dataloaders).
+type localDataloaderMount struct {
+	// Source is the cleaned absolute host directory.
+	Source string
+	// Target is the normalized container mount point ("/" + dst).
+	Target string
+}
+
+// dataloaderLocalMounts pairs every safe local dataloader source with its
+// normalized mount target, so a task reads it at "/"+dst exactly like a remote
+// dataloader ("dst=local_directory" -> "/local_directory"). It only reads the
+// Src and Dst fields and never touches credential content. Remote
+// object-storage sources, forbidden host paths and empty/relative entries yield
+// no mounts.
+//
+// Mounts are deduplicated on (source, target): binding the same host directory
+// at two different destinations is legitimate, while repeating the exact same
+// binding is not. Every mount is read-only, so a local dataloader can never
+// modify (or delete) the host data it exposes; read-write local dataloaders are
+// a potential follow-up once that behaviour has been tested.
+func dataloaderLocalMounts(specs []object.DataloaderSpec) ([]localDataloaderMount, error) {
+	var mounts []localDataloaderMount
 
 	seen := make(map[string]bool)
 
 	for _, spec := range specs {
 		hostPath := extractLocalHostPath(spec.Src)
-		if hostPath == "" || isForbiddenLocalSource(hostPath) || seen[hostPath] {
+		if hostPath == "" || isForbiddenLocalSource(hostPath) {
+			// Also rejected earlier by dataloaderMounts; never mount here.
 			continue
 		}
 
-		seen[hostPath] = true
-		sources = append(sources, hostPath)
+		target, err := dataloaderMountTarget(spec.Dst)
+		if err != nil {
+			return nil, newDataloaderMountError(
+				spec.Name,
+				"mount-target",
+				err,
+				`choose a dst that is a relative sub-directory, e.g. "local_directory"`,
+			)
+		}
+
+		key := hostPath + "|" + target
+		if seen[key] {
+			continue
+		}
+
+		seen[key] = true
+		mounts = append(mounts, localDataloaderMount{Source: hostPath, Target: target})
 	}
 
-	return sources
+	return mounts, nil
 }
 
 // rcloneBackendForScheme maps a dataloader URL scheme to the rclone backend
@@ -963,7 +1013,9 @@ func (d *DockerRuntime) RemoveDataloaderVolumes(ctx context.Context, workflowRun
 // dataloaderMounts turns the dataloader specs of a task into container mounts:
 // one rclone-backed Docker volume per remote dataloader (scoped to this task
 // container), mounted read-write at "/"+dst, and a read-only bind mount per
-// safe file:// / bare absolute source.
+// safe file:// / bare absolute source, mounted at "/"+dst as well
+// (dst="local_directory" -> "/local_directory"). Local mounts are read-only: a
+// local dataloader must never be able to modify the host data it exposes.
 //
 // Volumes created by a failing call are removed again (reverse order) so a
 // partially provisioned task never leaks a volume.
@@ -991,6 +1043,13 @@ func (d *DockerRuntime) dataloaderMounts(
 				"point file:// dataloaders to a non-system data directory",
 			)
 		}
+	}
+
+	// Resolve local bind mounts up front: an invalid dst must fail the task
+	// before any remote volume is created.
+	localMounts, err := dataloaderLocalMounts(specs)
+	if err != nil {
+		return nil, err
 	}
 
 	// Preflight once per task: a missing plugin must surface even before the
@@ -1047,18 +1106,13 @@ func (d *DockerRuntime) dataloaderMounts(
 	}
 
 	// file:// and bare absolute sources stay plain read-only bind mounts: no
-	// FUSE, no credentials and no host dependency.
-	for _, src := range dataloaderLocalSources(specs) {
-		key := "bind|" + src
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-
+	// FUSE, no credentials and no host dependency. They are exposed at "/"+dst,
+	// the same contract as remote dataloaders.
+	for _, local := range localMounts {
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeBind,
-			Source:   src,
-			Target:   src,
+			Source:   local.Source,
+			Target:   local.Target,
 			ReadOnly: true,
 		})
 	}

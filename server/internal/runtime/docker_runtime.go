@@ -461,9 +461,10 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 	// Dataloaders are real kernel mounts: remote object-storage sources get a
 	// dynamically created per-task Docker volume backed by the rclone volume
 	// plugin, mounted read-write at "/"+dst (dst="my_bucket" -> /my_bucket).
-	// file:// and bare absolute sources stay plain read-only bind mounts. Every
-	// volume created here is rolled back if the container cannot be created or
-	// started, so a failed task never leaks a volume.
+	// file:// and bare absolute sources are bind-mounted read-only at "/"+dst
+	// too (same dst contract, no FUSE and no credentials). Every volume created
+	// here is rolled back if the container cannot be created or started, so a
+	// failed task never leaks a volume.
 	var dataloaderVolumes []string
 
 	if hasDataloaders {

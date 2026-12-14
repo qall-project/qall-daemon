@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"reflect"
@@ -140,11 +141,12 @@ func TestMappingSandboxDir(t *testing.T) {
 	}
 }
 
-func TestDataloaderLocalSources(t *testing.T) {
+func TestDataloaderLocalMounts(t *testing.T) {
 	tests := []struct {
-		name  string
-		specs []object.DataloaderSpec
-		want  []string
+		name    string
+		specs   []object.DataloaderSpec
+		want    []localDataloaderMount
+		wantErr bool
 	}{
 		{
 			name:  "no specs",
@@ -152,24 +154,43 @@ func TestDataloaderLocalSources(t *testing.T) {
 			want:  nil,
 		},
 		{
-			name: "file scheme source is stripped",
+			name: "file scheme source is stripped and dst is honored",
 			specs: []object.DataloaderSpec{
-				{Src: "file:///home/me/data"},
+				{Name: "local", Src: "file:///home/me/data", Dst: "data"},
 			},
-			want: []string{"/home/me/data"},
+			want: []localDataloaderMount{{Source: "/home/me/data", Target: "/data"}},
 		},
 		{
 			name: "bare absolute source is kept",
 			specs: []object.DataloaderSpec{
-				{Src: "/home/me/data"},
+				{Name: "local", Src: "/home/me/data", Dst: "/data/"},
 			},
-			want: []string{"/home/me/data"},
+			want: []localDataloaderMount{{Source: "/home/me/data", Target: "/data"}},
+		},
+		{
+			name: "same source at two destinations yields two mounts",
+			specs: []object.DataloaderSpec{
+				{Name: "a", Src: "file:///home/me/data", Dst: "data"},
+				{Name: "b", Src: "/home/me/data", Dst: "data-bis"},
+			},
+			want: []localDataloaderMount{
+				{Source: "/home/me/data", Target: "/data"},
+				{Source: "/home/me/data", Target: "/data-bis"},
+			},
+		},
+		{
+			name: "identical bindings are deduplicated",
+			specs: []object.DataloaderSpec{
+				{Name: "a", Src: "file:///home/me/data", Dst: "data"},
+				{Name: "b", Src: "/home/me/data/", Dst: "/data/"},
+			},
+			want: []localDataloaderMount{{Source: "/home/me/data", Target: "/data"}},
 		},
 		{
 			name: "object storage sources are skipped",
 			specs: []object.DataloaderSpec{
-				{Src: "s3://bucket/path"},
-				{Src: "gs://bucket/path"},
+				{Name: "s3", Src: "s3://bucket/path", Dst: "bucket"},
+				{Name: "gs", Src: "gs://bucket/path", Dst: "gcs"},
 			},
 			want: nil,
 		},
@@ -183,28 +204,69 @@ func TestDataloaderLocalSources(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "duplicate sources are deduplicated",
+			name: "forbidden sources are skipped",
 			specs: []object.DataloaderSpec{
-				{Src: "file:///home/me/data"},
-				{Src: "/home/me/data"},
+				{Name: "root", Src: "file:///", Dst: "root"},
+				{Name: "socket", Src: "/var/run/docker.sock", Dst: "docker"},
 			},
-			want: []string{"/home/me/data"},
+			want: nil,
 		},
 		{
 			name: "mixed sources",
 			specs: []object.DataloaderSpec{
-				{Src: "file:///home/me/data"},
-				{Src: "s3://bucket/path"},
-				{Src: "/opt/shared"},
+				{Name: "a", Src: "file:///home/me/data", Dst: "data"},
+				{Name: "b", Src: "s3://bucket/path", Dst: "bucket"},
+				{Name: "c", Src: "/opt/shared", Dst: "shared"},
 				{Src: ""},
 			},
-			want: []string{"/home/me/data", "/opt/shared"},
+			want: []localDataloaderMount{
+				{Source: "/home/me/data", Target: "/data"},
+				{Source: "/opt/shared", Target: "/shared"},
+			},
+		},
+		{
+			name: "dst is required",
+			specs: []object.DataloaderSpec{
+				{Name: "local", Src: "/home/me/data"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "dst cannot escape",
+			specs: []object.DataloaderSpec{
+				{Name: "local", Src: "/home/me/data", Dst: "../escape"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "reserved targets are rejected",
+			specs: []object.DataloaderSpec{
+				{Name: "local", Src: "/home/me/data", Dst: "workdir"},
+			},
+			wantErr: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := dataloaderLocalSources(tt.specs)
+			got, err := dataloaderLocalMounts(tt.specs)
+
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got mounts %v", got)
+				}
+
+				var mountErr *DataloaderMountError
+				if !errors.As(err, &mountErr) || mountErr.Stage != "mount-target" {
+					t.Fatalf("expected a mount-target DataloaderMountError, got %v", err)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %v, want %v", got, tt.want)

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -68,6 +69,11 @@ func TestDataloaderMountTarget(t *testing.T) {
 		{name: "nested name", dst: "data/mnist", want: "/data/mnist"},
 		{name: "root is rejected", dst: "/", wantErr: true},
 		{name: "traversal is rejected", dst: "..", wantErr: true},
+		{name: "task sandbox is reserved", dst: "workdir", wantErr: true},
+		{name: "block registry is reserved", dst: "/registry/", wantErr: true},
+		{name: "secrets are reserved", dst: "run/secrets", wantErr: true},
+		{name: "kernel paths are reserved", dst: "proc", wantErr: true},
+		{name: "nested path outside reserved roots is allowed", dst: "data/workdir", want: "/data/workdir"},
 	}
 
 	for _, tt := range tests {
@@ -410,7 +416,7 @@ func TestIsRclonePlugin(t *testing.T) {
 func TestDataloaderMountsLocalOnly(t *testing.T) {
 	daemonRuntime := &DockerRuntime{}
 
-	mounts, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", []object.DataloaderSpec{
+	mounts, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", "task-1", []object.DataloaderSpec{
 		{Name: "local", Src: "file:///tmp/qall-test-data", Dst: "data"},
 		{Name: "local-bis", Src: "/tmp/qall-test-data", Dst: "data-bis"},
 	})
@@ -418,20 +424,42 @@ func TestDataloaderMountsLocalOnly(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(mounts) != 1 {
-		t.Fatalf("expected one deduplicated bind mount, got %+v", mounts)
+	if len(mounts) != 2 {
+		t.Fatalf("expected one read-only bind mount per destination, got %+v", mounts)
 	}
 
-	got := mounts[0]
-	if got.Type != mount.TypeBind || got.Source != "/tmp/qall-test-data" || got.Target != "/tmp/qall-test-data" || !got.ReadOnly {
-		t.Fatalf("unexpected local mount: %+v", got)
+	// The same host directory bound at two destinations is legitimate and must
+	// expose each one at "/"+dst, exactly like a remote dataloader.
+	want := []mount.Mount{
+		{Type: mount.TypeBind, Source: "/tmp/qall-test-data", Target: "/data", ReadOnly: true},
+		{Type: mount.TypeBind, Source: "/tmp/qall-test-data", Target: "/data-bis", ReadOnly: true},
+	}
+	if !reflect.DeepEqual(mounts, want) {
+		t.Fatalf("local mounts = %+v, want %+v", mounts, want)
+	}
+}
+
+func TestDataloaderMountsValidatesLocalTargetBeforeRemotePreflight(t *testing.T) {
+	daemonRuntime := &DockerRuntime{}
+
+	// No Docker client: a valid remote spec would fail the plugin preflight, but
+	// the invalid local dst must be reported first (before any volume is
+	// provisioned).
+	_, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", "task-1", []object.DataloaderSpec{
+		{Name: "local", Src: "/tmp/qall-test-data", Dst: ".."},
+		{Name: "mnist", Src: "s3://bucket/prefix", Dst: "mnist"},
+	})
+
+	var mountErr *DataloaderMountError
+	if !errors.As(err, &mountErr) || mountErr.Stage != "mount-target" {
+		t.Fatalf("expected a mount-target DataloaderMountError, got %v", err)
 	}
 }
 
 func TestDataloaderMountsRemoteWithoutPluginClient(t *testing.T) {
 	daemonRuntime := &DockerRuntime{}
 
-	_, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", []object.DataloaderSpec{
+	_, err := daemonRuntime.dataloaderMounts(context.Background(), "run-1", "task-1", []object.DataloaderSpec{
 		{Name: "mnist", Src: "s3://bucket/prefix", Dst: "mnist"},
 	})
 	if err == nil {
