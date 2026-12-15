@@ -492,7 +492,7 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 		cmd = append(cmd, "--worker-address", wa)
 	}
 
-	taskEnv := []string{
+	envVariables := []string{
 		"PYTHONUNBUFFERED=1",
 		fmt.Sprintf("QALL_DAEMON_ADDRESS=%s", d.daemonAddr),
 		fmt.Sprintf("QALL_TOKEN_PATH=%s", workerTokenPath),
@@ -506,7 +506,7 @@ func (d *DockerRuntime) StartTask(ctx context.Context, imageTag string, args obj
 		Name: args.Name,
 		Config: &container.Config{
 			Image: imageTag,
-			Env:   taskEnv,
+			Env:   envVariables,
 			Cmd:   cmd,
 		},
 		HostConfig: &container.HostConfig{

@@ -4,6 +4,7 @@ package daemon_runtime_api_v1;
 
 import "google/protobuf/empty.proto";
 import "google/api/annotations.proto";
+import "google/protobuf/wrappers.proto";
 
 option go_package = "internal/server/protobuf/daemon_runtime_api_v1";
 
@@ -11,13 +12,6 @@ service Api {
 
   rpc GetServiceInfo(google.protobuf.Empty) returns (DaemonInfo) {
     option (google.api.http) = {get: "/v1"};
-  }
-
-  rpc CreateWorkerEntry(CreateWorkerEntryRequest) returns (WorkerEntry) {
-    option (google.api.http) = {
-      post: "/v1/workers"
-      body: "*"
-    };
   }
 
   rpc CreateResourceAssignment(CreateResourceAssignmentRequest) returns (ResourceAssignment) {
@@ -65,16 +59,11 @@ message DaemonInfo {
   string version = 2;
 }
 
-message CreateWorkerEntryRequest {
-  string worker_hash = 1;
-  string worker_provider = 2;
-  string input_format = 3;
-}
-
 message CreateResourceAssignmentRequest {
   string task_hash = 1;
   string resource_provider = 2;
-  string resource_name = 3;
+  repeated string resource_names = 3;
+  google.protobuf.StringValue worker_hash = 4;
 }
 
 message DataloaderEntry {
@@ -123,8 +112,8 @@ message GetTaskRunRequest {
 }
 
 message CreateArtifactRequest {
-  string  task_run_id = 1;
-  bytes   payload = 2;
+  google.protobuf.StringValue task_run_id = 1;
+  bytes payload = 2;
 }
 
 message ListArtifactsRequest {
@@ -151,11 +140,6 @@ message ListArtifactsResponse {
 message ResourceAssignment {
   string task_hash = 1;
   string resource_provider = 2;
-  string resource_name = 3;
-}
-
-message WorkerEntry {
-  string worker_hash = 1;
-  string worker_provider = 2;
-  string input_format = 3;
+  repeated string resource_names = 3;
+  string worker_hash = 4;
 }

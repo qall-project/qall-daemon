@@ -43,26 +43,10 @@ func (s *ApiV1Server) GetServiceInfo(ctx context.Context, in *emptypb.Empty) (*p
 	return &pbDaemon.DaemonInfo{Name: "qall-daemon", Version: "v1"}, nil
 }
 
-func (s *ApiV1Server) CreateWorkerEntry(ctx context.Context, req *pbDaemon.CreateWorkerEntryRequest) (*pbDaemon.WorkerEntry, error) {
-	log.Println("Request received: CreateWorkerEntry:", req.GetWorkerProvider(), req.GetInputFormat())
-
-	wk, err := s.core.CreateWorkerEntry(ctx, req.GetWorkerProvider(), req.GetWorkerHash(), req.GetInputFormat())
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &pbDaemon.WorkerEntry{
-		WorkerProvider: wk.WorkerProvider,
-		WorkerHash:     wk.WorkerHash,
-		InputFormat:    wk.InputFormat,
-	}, nil
-}
-
 func (s *ApiV1Server) CreateResourceAssignment(ctx context.Context, req *pbDaemon.CreateResourceAssignmentRequest) (*pbDaemon.ResourceAssignment, error) {
-	log.Println("Request received: CreateResourceAssignment:", req.GetResourceProvider(), req.GetResourceName())
+	log.Println("Request received: CreateResourceAssignment:", req.GetResourceProvider(), req.GetResourceNames())
 
-	ra, err := s.core.CreateResourceAssignment(ctx, req.GetResourceProvider(), req.GetTaskHash(), req.GetResourceName())
+	ra, err := s.core.CreateResourceAssignment(ctx, req.GetResourceProvider(), req.GetTaskHash(), req.GetWorkerHash().GetValue(), req.GetResourceNames())
 
 	if err != nil {
 		return nil, err
@@ -71,7 +55,8 @@ func (s *ApiV1Server) CreateResourceAssignment(ctx context.Context, req *pbDaemo
 	return &pbDaemon.ResourceAssignment{
 		ResourceProvider: ra.ResourceProvider,
 		TaskHash:         ra.TaskHash,
-		ResourceName:     ra.ResourceName,
+		ResourceNames:    ra.ResourceNames,
+		WorkerHash:       ra.WorkerHash,
 	}, nil
 }
 
@@ -150,24 +135,25 @@ func (s *ApiV1Server) GetTaskRun(ctx context.Context, req *pbDaemon.GetTaskRunRe
 func (s *ApiV1Server) CreateArtifact(ctx context.Context, req *pbDaemon.CreateArtifactRequest) (*pbDaemon.Artifact, error) {
 	log.Println("Request received: CreateArtifact")
 
-	auth, err := s.core.AuthTask(ctx, req.GetTaskRunId())
+	auth, err := s.core.AuthTask(ctx, req.GetTaskRunId().GetValue())
+
 	if err != nil {
 		return nil, err
 	}
 
-	newArtifact := object.ArtifactRequest{
-		TaskRunId: req.GetTaskRunId(),
+	createArtifact := object.CreateArtifactRequest{
+		TaskRunId: req.GetTaskRunId().GetValue(),
 		Payload:   req.GetPayload(),
 	}
 
-	info, err := s.core.CreateArtifact(ctx, newArtifact, auth)
+	artifact, err := s.core.CreateArtifact(ctx, createArtifact, auth)
 	if err != nil {
 		log.Printf("[Error] Failed to store artifact: %v", err)
 		return nil, fmt.Errorf("failed to persist artifact: %v", err)
 	}
 
 	return &pbDaemon.Artifact{
-		Hash: info.Hash,
+		Hash: artifact.Hash,
 	}, nil
 }
 

@@ -62,6 +62,7 @@ func (e *DaemonCore) RunTask(
 
 	providerName := "local"
 	resourceName := "local"
+	workerHash := ""
 	assignment, exists := e.resourceAssignments[taskHash]
 
 	if providerCredentials == nil {
@@ -70,37 +71,39 @@ func (e *DaemonCore) RunTask(
 
 	if exists {
 		providerName = assignment.ResourceProvider
-		resourceName = assignment.ResourceName
-		providerCredentials["target_resource"] = resourceName
+		workerHash = assignment.WorkerHash
+
+		if len(assignment.ResourceNames) > 0 {
+			resourceName = assignment.ResourceNames[0]
+			providerCredentials["target_resource"] = resourceName
+		}
 	}
 
 	envVariables := e.buildProviderEnvVars(providerName, providerCredentials)
 
-	workerRuns, err := e.startQuantumWorkers(
-		ctx,
-		taskPayload.QuantumRunInputFormats,
-		taskRun.Id,
-		envVariables,
-		providerName,
-	)
-
-	if err != nil {
-		_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
-
-		return nil, fmt.Errorf(
-			"failed to start quantum workers: %w",
-			err,
-		)
-	}
-
 	token := uuid.New().String()
-
 	workerAddresses := []string{}
+	var workerRun *object.WorkerRun
 
-	if workerRuns != nil && len(workerRuns) > 0 {
-		for _, w := range workerRuns {
-			workerAddresses = append(workerAddresses, w.Address)
+	if workerHash != "" {
+		workerRun, err = e.startQuantumWorker(
+			ctx,
+			taskRun.Id,
+			workerHash,
+			envVariables,
+			providerName,
+		)
+
+		if err != nil {
+			_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
+
+			return nil, fmt.Errorf(
+				"failed to start quantum worker: %w",
+				err,
+			)
 		}
+
+		workerAddresses = append(workerAddresses, workerRun.Address)
 	}
 
 	taskRuntimeArgs := object.TaskRuntimeArgs{
@@ -130,7 +133,9 @@ func (e *DaemonCore) RunTask(
 
 	if err != nil {
 		e.releaseTaskDataloaderVolumes(ctx, taskRun.Id)
-		e.stopWorkerRuns(ctx, workerRuns)
+		if workerRun != nil {
+			e.stopWorkerRun(ctx, workerRun)
+		}
 
 		_ = e.taskStore.DeleteTaskRun(
 			ctx,
@@ -152,7 +157,10 @@ func (e *DaemonCore) RunTask(
 	); err != nil {
 		e.releaseTaskDataloaderVolumes(ctx, taskRun.Id)
 		e.runtime.Stop(ctx, containerID)
-		e.stopWorkerRuns(ctx, workerRuns)
+
+		if workerRun != nil {
+			e.stopWorkerRun(ctx, workerRun)
+		}
 
 		return nil, fmt.Errorf(
 			"failed to persist task container: %w",

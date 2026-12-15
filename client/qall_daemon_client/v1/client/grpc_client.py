@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
-from pathlib import Path
 
 import grpc
 import time
@@ -20,6 +19,7 @@ import time
 from typing import Optional
 
 from google.protobuf import empty_pb2
+from google.protobuf.wrappers_pb2 import StringValue
 
 from qall_daemon_client.v1.client.protobuf.daemon_runtime_api_v1 import (
     daemon_runtime_api_v1_pb2 as pb2,
@@ -30,10 +30,8 @@ from qall_daemon_client.v1.client.protobuf.daemon_runtime_api_v1 import (
 from qall_daemon_client.v1.objects import (
     Artifact,
     DaemonInfo,
-    DataloaderEntry,
     TaskRun,
     TaskRunStatus,
-    WorkerEntry,
     ResourceAssignment,
 )
 
@@ -79,12 +77,17 @@ class GrpcDaemonClient(DaemonClient):
         return DaemonInfo(name=response.name, version=response.version)
 
     def create_resource_assignment(
-        self, task_hash: str, resource_provider: str, resource_name: str
+        self,
+        task_hash: str,
+        resource_provider: str,
+        resource_names: list[str],
+        worker_hash: Optional[str] = None,
     ) -> ResourceAssignment:
         request = pb2.CreateResourceAssignmentRequest(
             task_hash=task_hash,
             resource_provider=resource_provider,
-            resource_name=resource_name,
+            resource_names=resource_names,
+            worker_hash=StringValue(value=worker_hash),
         )
 
         response = self.__stub.CreateResourceAssignment(request)
@@ -92,24 +95,8 @@ class GrpcDaemonClient(DaemonClient):
         return ResourceAssignment(
             task_hash=response.task_hash,
             resource_provider=response.resource_provider,
-            resource_name=response.resource_name,
-        )
-
-    def create_worker_entry(
-        self, worker_hash: str, worker_provider: str, input_format: str
-    ) -> WorkerEntry:
-        request = pb2.CreateWorkerEntryRequest(
-            worker_hash=worker_hash,
-            worker_provider=worker_provider,
-            input_format=input_format,
-        )
-
-        response = self.__stub.CreateWorkerEntry(request)
-
-        return WorkerEntry(
+            resource_names=response.resource_names,
             worker_hash=response.worker_hash,
-            worker_provider=response.worker_provider,
-            input_format=response.input_format,
         )
 
     def create_task_run(
@@ -179,11 +166,11 @@ class GrpcDaemonClient(DaemonClient):
 
     def create_artifact(
         self,
-        task_run_id: str,
         payload: bytes,
+        task_run_id: Optional[str] = None,
     ) -> Artifact:
         request = pb2.CreateArtifactRequest(
-            task_run_id=task_run_id,
+            task_run_id=StringValue(value=task_run_id),
             payload=payload,
         )
 
