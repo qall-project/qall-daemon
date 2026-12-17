@@ -120,12 +120,19 @@ func (e *DaemonCore) RunTask(
 		Dataloaders:          e.dataloadersForTask(workflowRunId, taskHash),
 	}
 
+	// Reference the run's dataloader volumes before starting the container:
+	// every failure path below releases them again so a task that never runs
+	// cannot keep a volume alive.
+	dataloaderNames := e.acquireRunDataloaderVolumes(workflowRunId, taskRuntimeArgs.Dataloaders)
+	e.recordTaskDataloaderScope(taskRun.Id, workflowRunId, dataloaderNames)
+
 	containerID, err := e.startTask(
 		ctx,
 		taskRuntimeArgs,
 	)
 
 	if err != nil {
+		e.releaseTaskDataloaderVolumes(ctx, taskRun.Id)
 		if workerRun != nil {
 			e.stopWorkerRun(ctx, workerRun)
 		}
@@ -148,6 +155,7 @@ func (e *DaemonCore) RunTask(
 		ctx,
 		taskRun,
 	); err != nil {
+		e.releaseTaskDataloaderVolumes(ctx, taskRun.Id)
 		e.runtime.Stop(ctx, containerID)
 
 		if workerRun != nil {
@@ -167,15 +175,23 @@ func (e *DaemonCore) RunTask(
 
 func (e *DaemonCore) GetTaskStatus(ctx context.Context, taskRunId string) (*object.TaskRun, error) {
 	taskRun, err := e.taskStore.GetTaskRun(ctx, taskRunId)
-
 	if err != nil {
 		return nil, fmt.Errorf("error querying task store: %w", err)
+	}
+
+	// If the task already reached a terminal state, return it directly:
+	// successful containers are removed on completion, so re-querying Docker
+	// would otherwise report StatusUnknown.
+	if taskRun.Status == object.StatusDone || taskRun.Status == object.StatusError {
+		return &object.TaskRun{
+			Id:     taskRunId,
+			Status: taskRun.Status,
+		}, nil
 	}
 
 	log.Printf("[Daemon] task run ID %s mapped to container ID %s", taskRunId, taskRun.ContainerId[:8])
 
 	status, err := e.runtime.GetStatus(ctx, taskRun.ContainerId)
-
 	if err != nil {
 		return nil, fmt.Errorf("failed to check worker status: %w", err)
 	}
@@ -188,11 +204,17 @@ func (e *DaemonCore) GetTaskStatus(ctx context.Context, taskRunId string) (*obje
 			return nil, fmt.Errorf("failed to remove token file %s for task run ID %s: %w", tokenPath, taskRunId, err)
 		}
 
-		dataloadersFilename := fmt.Sprintf("%s.dataloaders.json", taskRunId)
-		dataloadersPath := filepath.Join(runtime.HostSecretsDir, dataloadersFilename)
+		// Remove the container (and its per-task volumes) on success;
+		// keep failed containers intact for `docker logs` debugging.
+		e.finalizeTaskContainer(ctx, taskRun.ContainerId, taskRunId, status == object.StatusDone)
 
-		if err := os.Remove(dataloadersPath); err != nil && !os.IsNotExist(err) {
-			return nil, fmt.Errorf("dataloaders secrets file %s for task run ID %s not found", dataloadersPath, taskRunId)
+		// Release the dataloader volumes this task referenced; the volumes
+		// whose reference count reached zero are removed from Docker.
+		e.releaseTaskDataloaderVolumes(ctx, taskRunId)
+
+		taskRun.Status = status
+		if _, err := e.taskStore.UpdateTaskRun(ctx, taskRun); err != nil {
+			log.Printf("[Daemon] failed to persist terminal status %s for task run %s: %v", status, taskRunId, err)
 		}
 	}
 

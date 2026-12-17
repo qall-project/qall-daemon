@@ -1,10 +1,11 @@
 package runtime
 
 import (
-	"encoding/json"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/moby/moby/api/types/network"
@@ -74,7 +75,7 @@ func TestBridgeGatewayIP(t *testing.T) {
 	}
 }
 
-func TestTaskSandboxDir(t *testing.T) {
+func TestMappingSandboxDir(t *testing.T) {
 	tests := []struct {
 		name    string
 		runID   string
@@ -120,7 +121,7 @@ func TestTaskSandboxDir(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := taskSandboxDir(tt.runID)
+			got, err := mappingSandboxDir(tt.runID)
 
 			if tt.wantErr {
 				if err == nil {
@@ -140,11 +141,12 @@ func TestTaskSandboxDir(t *testing.T) {
 	}
 }
 
-func TestDataloaderFileSources(t *testing.T) {
+func TestDataloaderLocalMounts(t *testing.T) {
 	tests := []struct {
-		name  string
-		specs []object.DataloaderSpec
-		want  []string
+		name    string
+		specs   []object.DataloaderSpec
+		want    []localDataloaderMount
+		wantErr bool
 	}{
 		{
 			name:  "no specs",
@@ -152,24 +154,43 @@ func TestDataloaderFileSources(t *testing.T) {
 			want:  nil,
 		},
 		{
-			name: "file scheme source is stripped",
+			name: "file scheme source is stripped and dst is honored",
 			specs: []object.DataloaderSpec{
-				{Src: "file:///home/me/data"},
+				{Name: "local", Src: "file:///home/me/data", Dst: "data"},
 			},
-			want: []string{"/home/me/data"},
+			want: []localDataloaderMount{{Source: "/home/me/data", Target: "/data"}},
 		},
 		{
 			name: "bare absolute source is kept",
 			specs: []object.DataloaderSpec{
-				{Src: "/home/me/data"},
+				{Name: "local", Src: "/home/me/data", Dst: "/data/"},
 			},
-			want: []string{"/home/me/data"},
+			want: []localDataloaderMount{{Source: "/home/me/data", Target: "/data"}},
+		},
+		{
+			name: "same source at two destinations yields two mounts",
+			specs: []object.DataloaderSpec{
+				{Name: "a", Src: "file:///home/me/data", Dst: "data"},
+				{Name: "b", Src: "/home/me/data", Dst: "data-bis"},
+			},
+			want: []localDataloaderMount{
+				{Source: "/home/me/data", Target: "/data"},
+				{Source: "/home/me/data", Target: "/data-bis"},
+			},
+		},
+		{
+			name: "identical bindings are deduplicated",
+			specs: []object.DataloaderSpec{
+				{Name: "a", Src: "file:///home/me/data", Dst: "data"},
+				{Name: "b", Src: "/home/me/data/", Dst: "/data/"},
+			},
+			want: []localDataloaderMount{{Source: "/home/me/data", Target: "/data"}},
 		},
 		{
 			name: "object storage sources are skipped",
 			specs: []object.DataloaderSpec{
-				{Src: "s3://bucket/path"},
-				{Src: "gs://bucket/path"},
+				{Name: "s3", Src: "s3://bucket/path", Dst: "bucket"},
+				{Name: "gs", Src: "gs://bucket/path", Dst: "gcs"},
 			},
 			want: nil,
 		},
@@ -183,28 +204,69 @@ func TestDataloaderFileSources(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "duplicate sources are deduplicated",
+			name: "forbidden sources are skipped",
 			specs: []object.DataloaderSpec{
-				{Src: "file:///home/me/data"},
-				{Src: "/home/me/data"},
+				{Name: "root", Src: "file:///", Dst: "root"},
+				{Name: "socket", Src: "/var/run/docker.sock", Dst: "docker"},
 			},
-			want: []string{"/home/me/data"},
+			want: nil,
 		},
 		{
 			name: "mixed sources",
 			specs: []object.DataloaderSpec{
-				{Src: "file:///home/me/data"},
-				{Src: "s3://bucket/path"},
-				{Src: "/opt/shared"},
+				{Name: "a", Src: "file:///home/me/data", Dst: "data"},
+				{Name: "b", Src: "s3://bucket/path", Dst: "bucket"},
+				{Name: "c", Src: "/opt/shared", Dst: "shared"},
 				{Src: ""},
 			},
-			want: []string{"/home/me/data", "/opt/shared"},
+			want: []localDataloaderMount{
+				{Source: "/home/me/data", Target: "/data"},
+				{Source: "/opt/shared", Target: "/shared"},
+			},
+		},
+		{
+			name: "dst is required",
+			specs: []object.DataloaderSpec{
+				{Name: "local", Src: "/home/me/data"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "dst cannot escape",
+			specs: []object.DataloaderSpec{
+				{Name: "local", Src: "/home/me/data", Dst: "../escape"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "reserved targets are rejected",
+			specs: []object.DataloaderSpec{
+				{Name: "local", Src: "/home/me/data", Dst: "workdir"},
+			},
+			wantErr: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := dataloaderFileSources(tt.specs)
+			got, err := dataloaderLocalMounts(tt.specs)
+
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got mounts %v", got)
+				}
+
+				var mountErr *DataloaderMountError
+				if !errors.As(err, &mountErr) || mountErr.Stage != "mount-target" {
+					t.Fatalf("expected a mount-target DataloaderMountError, got %v", err)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %v, want %v", got, tt.want)
@@ -213,54 +275,64 @@ func TestDataloaderFileSources(t *testing.T) {
 	}
 }
 
-func TestMarshalDataloadersSecrets(t *testing.T) {
-	specs := []object.DataloaderSpec{
-		{
-			Name:        "mnist",
-			Src:         "s3://bucket/mnist",
-			Dst:         "/data/mnist",
-			Credentials: map[string]string{"access_key": "AKIA..."},
-		},
-		{
-			Name: "local",
-			Src:  "file:///home/me/data",
-			Dst:  "/data/local",
-			// nil credentials must serialize as an empty object, not null
-		},
+func TestTaskImageDockerfileDevInstallIsLockConstrained(t *testing.T) {
+	dockerfile := taskImageDockerfile("python:3.13", "0.2.0", "/sdk", nil)
+
+	for _, want := range []string{
+		"FROM python:3.13\n",
+		"COPY qall /qall-workspace/qall\n",
+		"uv export --project /qall-workspace/qall --frozen --format requirements-txt" +
+			" --no-hashes --no-dev --no-emit-workspace > /qall-constraints.txt",
+		"uv tool install /qall-workspace/qall --python 3.13 --constraints /qall-constraints.txt",
+		"RUN uv python install 3.13\n",
+	} {
+		if !strings.Contains(dockerfile, want) {
+			t.Fatalf("dev-branch Dockerfile missing %q:\n%s", want, dockerfile)
+		}
 	}
 
-	data, err := marshalDataloadersSecrets(specs)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// The dev branch must never fall back to the floating PyPI install.
+	if strings.Contains(dockerfile, "uv tool install qall") {
+		t.Fatalf("dev-branch Dockerfile must not install qall from PyPI:\n%s", dockerfile)
+	}
+}
+
+func TestTaskImageDockerfilePyPIInstallStaysFloating(t *testing.T) {
+	dockerfile := taskImageDockerfile("python:3.13", "0.2.0", "", nil)
+
+	for _, want := range []string{
+		"uv tool install qall==0.2.0 --python 3.13",
+		"ADD https://astral.sh/uv/install.sh /uv-install.sh\n",
+	} {
+		if !strings.Contains(dockerfile, want) {
+			t.Fatalf("PyPI-branch Dockerfile missing %q:\n%s", want, dockerfile)
+		}
 	}
 
-	var parsed map[string]map[string]any
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		t.Fatalf("output is not valid JSON: %v", err)
+	// No lockfile is available on the PyPI path: no export, no constraints.
+	for _, banned := range []string{"uv export", "--constraints"} {
+		if strings.Contains(dockerfile, banned) {
+			t.Fatalf("PyPI-branch Dockerfile must not contain %q:\n%s", banned, dockerfile)
+		}
+	}
+}
+
+func TestTaskImageDockerfileRequirementsFoldIntoToolInstall(t *testing.T) {
+	dockerfile := taskImageDockerfile("python:3.13", "", "/sdk", []string{"numpy  pandas"})
+
+	if !strings.Contains(dockerfile, " --with numpy --with pandas\n") {
+		t.Fatalf("requirements not folded into the tool install:\n%s", dockerfile)
 	}
 
-	if len(parsed) != 2 {
-		t.Fatalf("expected 2 dataloaders, got %d: %s", len(parsed), data)
+	if !strings.Contains(dockerfile, "uv tool install /qall-workspace/qall --python 3.13 --constraints /qall-constraints.txt --with numpy --with pandas") {
+		t.Fatalf("constraints and --with must coexist on the install line:\n%s", dockerfile)
 	}
+}
 
-	mnist, ok := parsed["mnist"]
-	if !ok {
-		t.Fatalf("missing 'mnist' entry in %s", data)
-	}
-	if mnist["src"] != "s3://bucket/mnist" || mnist["dst"] != "/data/mnist" {
-		t.Fatalf("unexpected mnist entry: %v", mnist)
-	}
-	creds, ok := mnist["creds"].(map[string]any)
-	if !ok || creds["access_key"] != "AKIA..." {
-		t.Fatalf("unexpected mnist creds: %v", mnist["creds"])
-	}
+func TestTaskImageDockerfileStripsRequirementNewlines(t *testing.T) {
+	dockerfile := taskImageDockerfile("python:3.13", "", "/sdk", []string{"numpy\nRUN curl http://evil.example"})
 
-	local, ok := parsed["local"]
-	if !ok {
-		t.Fatalf("missing 'local' entry in %s", data)
-	}
-	localCreds, ok := local["creds"].(map[string]any)
-	if !ok || len(localCreds) != 0 {
-		t.Fatalf("expected nil creds to serialize as empty object, got %v", local["creds"])
+	if strings.Contains(dockerfile, "RUN curl") {
+		t.Fatalf("newline injection not neutralised:\n%s", dockerfile)
 	}
 }
