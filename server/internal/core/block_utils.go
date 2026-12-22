@@ -16,7 +16,7 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/registry"
 )
 
-func GetTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.TaskPayload, error) {
+func GetTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.Payload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -50,7 +50,7 @@ func GetTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvi
 	}
 }
 
-func ExtractTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.TaskPayload, error) {
+func ExtractTaskPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.Payload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -71,7 +71,7 @@ func ExtractTaskPayload(ctx context.Context, hash string, reg registry.RegistryP
 
 	log.Printf("'task_payload' block reached. Extracting execution metadata.")
 
-	payload := &object.TaskPayload{
+	payload := &object.Payload{
 		Requirements: make([]string, 0),
 	}
 
@@ -123,7 +123,7 @@ func ExtractTaskPayload(ctx context.Context, hash string, reg registry.RegistryP
 	return payload, nil
 }
 
-func GetWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.WorkerPayload, error) {
+func GetWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.Payload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -157,7 +157,7 @@ func GetWorkerPayload(ctx context.Context, hash string, reg registry.RegistryPro
 	}
 }
 
-func ExtractWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.WorkerPayload, error) {
+func ExtractWorkerPayload(ctx context.Context, hash string, reg registry.RegistryProvider) (*object.Payload, error) {
 	block, err := extractBlock(ctx, hash, reg)
 
 	if err != nil {
@@ -177,7 +177,7 @@ func ExtractWorkerPayload(ctx context.Context, hash string, reg registry.Registr
 	}
 
 	log.Printf("'worker_payload' block reached. Extracting execution metadata.")
-	payload := &object.WorkerPayload{
+	payload := &object.Payload{
 		Requirements: make([]string, 0),
 	}
 

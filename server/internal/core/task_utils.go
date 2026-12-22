@@ -10,8 +10,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
-	builderobj "github.com/qall-project/qall-builder/pkg/object"
-	"github.com/qall-project/qall-daemon/server/internal/object"
+	"github.com/qall-project/qall-data/go/pkg/object"
 )
 
 const defaultImage = "docker-proxy.internal.scaleway.com/python:3.13-slim"
@@ -23,38 +22,14 @@ func resolveImage(img string) string {
 	return img
 }
 
-func toBuilderPayload(p *object.TaskPayload) builderobj.BuildPayload {
-	return builderobj.BuildPayload{
-		Type:               p.Type,
-		CodeFormat:         p.CodeFormat,
-		Code:               p.Code,
-		Requirements:       p.Requirements,
-		Image:              resolveImage(p.Image),
-		RuntimeQallVersion: p.RuntimeQallVersion,
-		Dockerfile:         p.Dockerfile,
-	}
-}
-
-func toBuilderWPayload(p *object.WorkerPayload) builderobj.BuildPayload {
-	return builderobj.BuildPayload{
-		Type:               p.Type,
-		CodeFormat:         p.CodeFormat,
-		Code:               p.Code,
-		Requirements:       p.Requirements,
-		Image:              resolveImage(p.Image),
-		RuntimeQallVersion: p.RuntimeQallVersion,
-		Dockerfile:         p.Dockerfile,
-	}
-}
-
 // buildTaskImage builds (or retrieves from local cache) the Docker image for a task payload.
-func (e *DaemonCore) buildTaskImage(ctx context.Context, payload *object.TaskPayload) (string, error) {
-	return e.runtime.CreateImage(ctx, "qall-task", toBuilderPayload(payload))
+func (e *DaemonCore) buildTaskImage(ctx context.Context, payload *object.Payload) (string, error) {
+	return e.runtime.CreateImage(ctx, "qall-task", payload)
 }
 
 // buildWorkerImage builds (or retrieves from local cache) the Docker image for a worker payload.
-func (e *DaemonCore) buildWorkerImage(ctx context.Context, payload *object.WorkerPayload) (string, error) {
-	return e.runtime.CreateImage(ctx, "qall-worker", toBuilderWPayload(payload))
+func (e *DaemonCore) buildWorkerImage(ctx context.Context, payload *object.Payload) (string, error) {
+	return e.runtime.CreateImage(ctx, "qall-worker", payload)
 }
 
 // startQuantumWorker resolves the worker payload, builds its image, and starts the worker container.
@@ -91,7 +66,7 @@ func (e *DaemonCore) startQuantumWorkerWithImage(
 	taskRunId string,
 	workerHash string,
 	workerImageTag string,
-	workerPayload *object.WorkerPayload,
+	workerPayload *object.Payload,
 	envVariables map[string]string,
 	providerName string,
 ) (*object.WorkerRun, error) {

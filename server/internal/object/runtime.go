@@ -1,5 +1,9 @@
 package object
 
+import (
+	"github.com/qall-project/qall-data/go/pkg/object"
+)
+
 type RuntimeStatus string
 
 const (
@@ -27,7 +31,7 @@ type DataloaderEntry struct {
 }
 
 type TaskRuntimeArgs struct {
-	Payload              *TaskPayload
+	Payload              *object.Payload
 	TaskRunId            string
 	WorkflowRunId        string
 	HostBlockRegistryDir string
@@ -41,7 +45,7 @@ type TaskRuntimeArgs struct {
 }
 
 type WorkerRuntimeArgs struct {
-	Payload              *WorkerPayload
+	Payload              *object.Payload
 	HostBlockRegistryDir string
 	TaskRunId            string
 	WorkerRunId          string

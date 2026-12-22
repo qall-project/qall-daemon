@@ -8,9 +8,9 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/datastore"
 	"github.com/qall-project/qall-daemon/server/internal/registry"
 
-	bs "github.com/qall-project/qall-registry/server/pkg/blockstores/local"
+	bs "github.com/qall-project/qall-registry/server/pkg/blockstores"
 	regCore "github.com/qall-project/qall-registry/server/pkg/core"
-	ds "github.com/qall-project/qall-registry/server/pkg/datastores/local"
+	ds "github.com/qall-project/qall-registry/server/pkg/datastores"
 )
 
 func newLocalStorage(blockRegistryDir string, artifactRegistryDir string) (*StorageCollection, error) {
