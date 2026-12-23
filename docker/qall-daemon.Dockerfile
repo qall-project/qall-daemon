@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 RUN apk add --no-cache ca-certificates
 
@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 \
     -trimpath \
     -ldflags="-s -w" \
     -o /qall-daemon \
-    ./cmd/start_daemon.go
+    ./cmd/main.go
 
 
 FROM alpine:3.22

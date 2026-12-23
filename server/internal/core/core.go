@@ -7,11 +7,11 @@ import (
 
 	"github.com/qall-project/qall-daemon/server/internal/datastore"
 	"github.com/qall-project/qall-daemon/server/internal/object"
-	"github.com/qall-project/qall-daemon/server/internal/registry"
 	"github.com/qall-project/qall-daemon/server/internal/runtime"
 	"github.com/qall-project/qall-daemon/server/internal/watchdog"
 
-	"github.com/qall-project/qall-registry/server/pkg/blockstores"
+	"github.com/qall-project/qall-registry/server/pkg/blockstore"
+	runnerbs "github.com/qall-project/qall-runner/pkg/blockstore"
 )
 
 // taskDataloaderScope is the dataloader bookkeeping of one task run: the run it
@@ -38,10 +38,10 @@ type taskFinalizerRuntime interface {
 }
 
 type DaemonCore struct {
-	registry             registry.RegistryProvider
+	registry             runnerbs.BlockWorkspace
 	hostBlockRegistryDir string
 	taskStore            datastore.MetadataStore
-	artifactStore        blockstores.BlockStore
+	artifactStore        blockstore.BlockStore
 	runtime              runtime.Runtime
 	resourceAssignments  map[string]*object.ResourceAssignment
 	watchdog             watchdog.WatchDog
@@ -64,15 +64,13 @@ type DaemonCore struct {
 }
 
 func NewDaemonCore(
-	reg registry.RegistryProvider,
+	reg runnerbs.BlockWorkspace,
 	hostBlockRegistryDir string,
 	meta datastore.MetadataStore,
-	bs blockstores.BlockStore,
-	runtime runtime.Runtime,
+	bs blockstore.BlockStore,
+	rt runtime.Runtime,
 ) (*DaemonCore, error) {
-
-	watchdog, err := watchdog.NewWatchdog(context.TODO())
-
+	wd, err := watchdog.NewWatchdog(context.TODO())
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +80,8 @@ func NewDaemonCore(
 		hostBlockRegistryDir: hostBlockRegistryDir,
 		taskStore:            meta,
 		artifactStore:        bs,
-		runtime:              runtime,
-		watchdog:             watchdog,
+		runtime:              rt,
+		watchdog:             wd,
 		resourceAssignments:  make(map[string]*object.ResourceAssignment),
 		runDataloaders:       make(map[string]map[string][]object.DataloaderSpec),
 		runDataloaderVolumes: make(map[string]map[string]int),
@@ -94,7 +92,7 @@ func NewDaemonCore(
 // removeDataloaderVolumes removes the given dataloader volumes of a run when the
 // runtime supports it. It is best-effort: a volume that cannot be removed is
 // swept by ReapRunDataloaderVolumes on shutdown.
-func (e *DaemonCore) removeDataloaderVolumes(ctx context.Context, workflowRunID string, names []string) {
+func (e *DaemonCore) RemoveDataloaderVolumes(ctx context.Context, workflowRunID string, names []string) {
 	if len(names) == 0 {
 		return
 	}
@@ -112,7 +110,7 @@ func (e *DaemonCore) removeDataloaderVolumes(ctx context.Context, workflowRunID 
 // finalizeTaskContainer removes a successful task container (along with its
 // token file and per-task dataloader volumes) while leaving failed containers
 // intact for `docker logs` debugging.
-func (e *DaemonCore) finalizeTaskContainer(ctx context.Context, containerID, taskRunID string, succeeded bool) {
+func (e *DaemonCore) FinalizeTaskContainer(ctx context.Context, containerID, taskRunID string, succeeded bool) {
 	finalizer, ok := e.runtime.(taskFinalizerRuntime)
 	if !ok {
 		return
@@ -131,7 +129,7 @@ func (e *DaemonCore) StopAllTasks(ctx context.Context) error {
 	stopErr := e.runtime.StopAll(ctx)
 
 	if volumeRuntime, ok := e.runtime.(dataloaderVolumeRuntime); ok {
-		for _, runID := range e.knownWorkflowRunIDs() {
+		for _, runID := range e.KnownWorkflowRunIDs() {
 			if err := volumeRuntime.ReapRunDataloaderVolumes(ctx, runID); err != nil {
 				log.Printf("[Daemon-Shutdown] Failed to reap dataloader volumes of workflow run %s: %v", runID, err)
 

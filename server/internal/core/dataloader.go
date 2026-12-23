@@ -6,13 +6,13 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/object"
 )
 
-// registerRunDataloaders records the whole run's dataloader entries, keyed by
+// RegisterRunDataloaders records the whole run's dataloader entries, keyed by
 // task_hash, under workflowRunId. It is called on every CreateTaskRunRequest —
 // the root request of a run carries the full Dag, while child submissions
 // (from inside task containers, which have no keyring) carry an empty list and
 // just resolve against the already-cached table. Entries with an empty
 // task_hash are ignored.
-func (e *DaemonCore) registerRunDataloaders(workflowRunId string, entries []object.DataloaderEntry) {
+func (e *DaemonCore) RegisterRunDataloaders(workflowRunId string, entries []object.DataloaderEntry) {
 	if len(entries) == 0 {
 		return
 	}
@@ -36,18 +36,22 @@ func (e *DaemonCore) registerRunDataloaders(workflowRunId string, entries []obje
 
 // dataloadersForTask returns the dataloader specs belonging to the given task
 // within a workflow run, as previously registered by registerRunDataloaders.
-func (e *DaemonCore) dataloadersForTask(workflowRunId string, taskHash string) []object.DataloaderSpec {
+func (e *DaemonCore) DataloadersForTask(workflowRunId, taskHash string) []object.DataloaderSpec {
 	e.dataloadersMu.RLock()
 	defer e.dataloadersMu.RUnlock()
 
-	return e.runDataloaders[workflowRunId][taskHash]
+	specs := e.runDataloaders[workflowRunId][taskHash]
+	if len(specs) == 0 {
+		return nil
+	}
+	return append([]object.DataloaderSpec(nil), specs...)
 }
 
 // acquireRunDataloaderVolumes records that one more task references the
 // dataloaders of the given specs and returns the (deduplicated) dataloader
 // names. Each task referencing a dataloader gets its own reference: the volume
 // is only removed once the last task of the run releases it.
-func (e *DaemonCore) acquireRunDataloaderVolumes(runID string, specs []object.DataloaderSpec) []string {
+func (e *DaemonCore) AcquireRunDataloaderVolumes(runID string, specs []object.DataloaderSpec) []string {
 	if len(specs) == 0 {
 		return nil
 	}
@@ -84,7 +88,7 @@ func (e *DaemonCore) acquireRunDataloaderVolumes(runID string, specs []object.Da
 //
 // The context is accepted for symmetry with the runtime cleanup the callers
 // perform right after a release.
-func (e *DaemonCore) releaseRunDataloaderVolumes(_ context.Context, runID string, names []string) []string {
+func (e *DaemonCore) ReleaseRunDataloaderVolumes(_ context.Context, runID string, names []string) []string {
 	if len(names) == 0 {
 		return nil
 	}
@@ -125,7 +129,7 @@ func (e *DaemonCore) releaseRunDataloaderVolumes(_ context.Context, runID string
 // references, so GetTaskStatus can release them when the task reaches a
 // terminal state (the task run record itself carries neither the workflow run
 // id nor the task hash).
-func (e *DaemonCore) recordTaskDataloaderScope(taskRunID, workflowRunID string, names []string) {
+func (e *DaemonCore) RecordTaskDataloaderScope(taskRunID, workflowRunID string, names []string) {
 	if taskRunID == "" || len(names) == 0 {
 		return
 	}
@@ -159,7 +163,7 @@ func (e *DaemonCore) takeTaskDataloaderScope(taskRunID string) (taskDataloaderSc
 
 // knownWorkflowRunIDs returns every workflow run id the daemon knows about,
 // from both the dataloader and the volume-refcount tables.
-func (e *DaemonCore) knownWorkflowRunIDs() []string {
+func (e *DaemonCore) KnownWorkflowRunIDs() []string {
 	e.dataloadersMu.RLock()
 	defer e.dataloadersMu.RUnlock()
 
@@ -188,16 +192,16 @@ func (e *DaemonCore) knownWorkflowRunIDs() []string {
 // releaseTaskDataloaderVolumes releases the dataloader volumes held by a task
 // run and removes the ones whose reference count reached zero. Failures to
 // remove a Docker volume are only logged: the run reaper sweeps leftovers.
-func (e *DaemonCore) releaseTaskDataloaderVolumes(ctx context.Context, taskRunID string) {
+func (e *DaemonCore) ReleaseTaskDataloaderVolumes(ctx context.Context, taskRunID string) {
 	scope, ok := e.takeTaskDataloaderScope(taskRunID)
 	if !ok {
 		return
 	}
 
-	released := e.releaseRunDataloaderVolumes(ctx, scope.workflowRunID, scope.names)
+	released := e.ReleaseRunDataloaderVolumes(ctx, scope.workflowRunID, scope.names)
 	if len(released) == 0 {
 		return
 	}
 
-	e.removeDataloaderVolumes(ctx, scope.workflowRunID, released)
+	e.RemoveDataloaderVolumes(ctx, scope.workflowRunID, released)
 }

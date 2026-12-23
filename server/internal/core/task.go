@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/qall-project/qall-daemon/server/internal/object"
 	"github.com/qall-project/qall-daemon/server/internal/runtime"
@@ -31,19 +32,11 @@ func (e *DaemonCore) RunTask(
 
 	// Cache the run's dataloader table (no-op for child submissions, which are
 	// resolved against the entries registered by the parent request).
-	e.registerRunDataloaders(workflowRunId, dataloaderEntries)
+	e.RegisterRunDataloaders(workflowRunId, dataloaderEntries)
 
-	taskPayload, err := getTaskPayload(
-		ctx,
-		taskHash,
-		e.registry,
-	)
-
+	taskPayload, err := e.registry.GetTaskPayload(ctx, taskHash)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to resolve task payload: %w",
-			err,
-		)
+		return nil, fmt.Errorf("failed to resolve task payload: %w", err)
 	}
 
 	taskRun := object.TaskRun{
@@ -51,14 +44,10 @@ func (e *DaemonCore) RunTask(
 	}
 
 	taskRunId, err := e.taskStore.CreateTaskRun(ctx, taskRun)
-	taskRun.Id = taskRunId
-
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to persist task run: %w",
-			err,
-		)
+		return nil, fmt.Errorf("failed to persist task run: %w", err)
 	}
+	taskRun.Id = taskRunId
 
 	providerName := "local"
 	resourceName := "local"
@@ -81,33 +70,67 @@ func (e *DaemonCore) RunTask(
 
 	envVariables := e.buildProviderEnvVars(providerName, providerCredentials)
 
+	// Build the task image and (if required) the worker image in parallel.
+	var (
+		taskImageTag   string
+		workerImageTag string
+	)
+
+	buildGroup, buildCtx := errgroup.WithContext(ctx)
+
+	buildGroup.Go(func() error {
+		tag, buildErr := e.buildTaskImage(buildCtx, taskPayload)
+		if buildErr != nil {
+			return fmt.Errorf("failed to build task image: %w", buildErr)
+		}
+		taskImageTag = tag
+		return nil
+	})
+
+	if workerHash != "" {
+		buildGroup.Go(func() error {
+			wp, payloadErr := e.registry.GetWorkerPayload(buildCtx, workerHash)
+			if payloadErr != nil {
+				return fmt.Errorf("failed to resolve worker payload: %w", payloadErr)
+			}
+
+			tag, buildErr := e.buildWorkerImage(buildCtx, wp)
+			if buildErr != nil {
+				return fmt.Errorf("failed to build worker image: %w", buildErr)
+			}
+			workerImageTag = tag
+			return nil
+		})
+	}
+
+	if err := buildGroup.Wait(); err != nil {
+		_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
+		return nil, err
+	}
+
 	token := uuid.New().String()
-	workerAddresses := []string{}
+	var workerAddresses []string
 	var workerRun *object.WorkerRun
 
 	if workerHash != "" {
-		workerRun, err = e.startQuantumWorker(
+		workerRun, err = e.startQuantumWorkerWithImage(
 			ctx,
 			taskRun.Id,
 			workerHash,
+			workerImageTag,
 			envVariables,
-			providerName,
 		)
 
 		if err != nil {
 			_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
-
-			return nil, fmt.Errorf(
-				"failed to start quantum worker: %w",
-				err,
-			)
+			return nil, fmt.Errorf("failed to start quantum worker: %w", err)
 		}
 
 		workerAddresses = append(workerAddresses, workerRun.Address)
 	}
 
 	taskRuntimeArgs := object.TaskRuntimeArgs{
-		Payload:              taskPayload,
+		// Payload:              taskPayload,
 		TaskRunId:            taskRunId,
 		WorkflowRunId:        workflowRunId,
 		HostBlockRegistryDir: e.hostBlockRegistryDir,
@@ -117,35 +140,24 @@ func (e *DaemonCore) RunTask(
 		WorkerAddresses:      workerAddresses,
 		Name:                 fmt.Sprintf("qall-task-%s", taskRunId[:8]),
 		EnvironmentVariables: envVariables,
-		Dataloaders:          e.dataloadersForTask(workflowRunId, taskHash),
+		Dataloaders:          e.DataloadersForTask(workflowRunId, taskHash),
 	}
 
 	// Reference the run's dataloader volumes before starting the container:
 	// every failure path below releases them again so a task that never runs
 	// cannot keep a volume alive.
-	dataloaderNames := e.acquireRunDataloaderVolumes(workflowRunId, taskRuntimeArgs.Dataloaders)
-	e.recordTaskDataloaderScope(taskRun.Id, workflowRunId, dataloaderNames)
+	dataloaderNames := e.AcquireRunDataloaderVolumes(workflowRunId, taskRuntimeArgs.Dataloaders)
+	e.RecordTaskDataloaderScope(taskRun.Id, workflowRunId, dataloaderNames)
 
-	containerID, err := e.startTask(
-		ctx,
-		taskRuntimeArgs,
-	)
+	containerID, err := e.runtime.StartTask(ctx, taskImageTag, taskRuntimeArgs)
 
 	if err != nil {
-		e.releaseTaskDataloaderVolumes(ctx, taskRun.Id)
+		e.ReleaseTaskDataloaderVolumes(ctx, taskRun.Id)
 		if workerRun != nil {
 			e.stopWorkerRun(ctx, workerRun)
 		}
-
-		_ = e.taskStore.DeleteTaskRun(
-			ctx,
-			taskRun.Id,
-		)
-
-		return nil, fmt.Errorf(
-			"runtime execution failed: %w",
-			err,
-		)
+		_ = e.taskStore.DeleteTaskRun(ctx, taskRun.Id)
+		return nil, fmt.Errorf("runtime execution failed: %w", err)
 	}
 
 	taskRun.ContainerId = containerID
@@ -155,17 +167,14 @@ func (e *DaemonCore) RunTask(
 		ctx,
 		taskRun,
 	); err != nil {
-		e.releaseTaskDataloaderVolumes(ctx, taskRun.Id)
+		e.ReleaseTaskDataloaderVolumes(ctx, taskRun.Id)
 		e.runtime.Stop(ctx, containerID)
 
 		if workerRun != nil {
 			e.stopWorkerRun(ctx, workerRun)
 		}
 
-		return nil, fmt.Errorf(
-			"failed to persist task container: %w",
-			err,
-		)
+		return nil, fmt.Errorf("failed to persist task container: %w", err)
 	}
 
 	e.watchTaskRun(ctx, taskRun)
@@ -179,9 +188,6 @@ func (e *DaemonCore) GetTaskStatus(ctx context.Context, taskRunId string) (*obje
 		return nil, fmt.Errorf("error querying task store: %w", err)
 	}
 
-	// If the task already reached a terminal state, return it directly:
-	// successful containers are removed on completion, so re-querying Docker
-	// would otherwise report StatusUnknown.
 	if taskRun.Status == object.StatusDone || taskRun.Status == object.StatusError {
 		return &object.TaskRun{
 			Id:     taskRunId,
@@ -189,28 +195,21 @@ func (e *DaemonCore) GetTaskStatus(ctx context.Context, taskRunId string) (*obje
 		}, nil
 	}
 
-	log.Printf("[Daemon] task run ID %s mapped to container ID %s", taskRunId, taskRun.ContainerId[:8])
-
 	status, err := e.runtime.GetStatus(ctx, taskRun.ContainerId)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check worker status: %w", err)
+		return nil, fmt.Errorf("failed to check task status: %w", err)
 	}
 
 	if status == object.StatusDone || status == object.StatusError {
-		tokenFilename := fmt.Sprintf("%s.token", taskRunId)
-		tokenPath := filepath.Join(runtime.HostSecretsDir, tokenFilename)
-
+		// Also removes the token even when FinalizeTask keeps a failed container for debugging.
+		tokenPath := filepath.Join(runtime.HostSecretsDir, fmt.Sprintf("%s.token", taskRunId))
 		if err := os.Remove(tokenPath); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("failed to remove token file %s for task run ID %s: %w", tokenPath, taskRunId, err)
 		}
 
-		// Remove the container (and its per-task volumes) on success;
-		// keep failed containers intact for `docker logs` debugging.
-		e.finalizeTaskContainer(ctx, taskRun.ContainerId, taskRunId, status == object.StatusDone)
-
-		// Release the dataloader volumes this task referenced; the volumes
-		// whose reference count reached zero are removed from Docker.
-		e.releaseTaskDataloaderVolumes(ctx, taskRunId)
+		if err := e.runtime.FinalizeTask(ctx, taskRun.ContainerId, taskRunId, status == object.StatusDone); err != nil {
+			log.Printf("[Daemon] failed to finalize task container %s for task run %s: %v", taskRun.ContainerId, taskRunId, err)
+		}
 
 		taskRun.Status = status
 		if _, err := e.taskStore.UpdateTaskRun(ctx, taskRun); err != nil {
