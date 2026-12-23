@@ -7,4 +7,5 @@ type WorkerPayload struct {
 	Requirements       []string
 	Image              string
 	RuntimeQallVersion string
+	Dockerfile         string
 }

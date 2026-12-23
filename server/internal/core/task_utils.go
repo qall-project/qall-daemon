@@ -2,268 +2,177 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"log"
-	"strings"
+	"net"
 
+	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+
+	builderobj "github.com/qall-project/qall-builder/pkg/object"
 	"github.com/qall-project/qall-daemon/server/internal/object"
 )
 
-const defaultImage = "docker-proxy.internal.scaleway.com/python:3.13-slim"
-
-func (d *DaemonCore) startTask(ctx context.Context, args object.TaskRuntimeArgs) (string, error) {
-	targetImage := args.Payload.Image
-
-	if targetImage == "" {
-		targetImage = defaultImage
+func toBuilderPayload(p object.TaskPayload) builderobj.BuildPayload {
+	return builderobj.BuildPayload{
+		Type:               p.Type,
+		CodeFormat:         p.CodeFormat,
+		Code:               p.Code,
+		Requirements:       p.Requirements,
+		Image:              p.Image,
+		RuntimeQallVersion: p.RuntimeQallVersion,
+		Dockerfile:         p.Dockerfile,
 	}
-
-	customImageTag, err := d.runtime.CreateImage(ctx, "qall-task", targetImage, args.Payload.RuntimeQallVersion, args.Payload.Requirements)
-
-	if err != nil {
-		return "", err
-	}
-
-	containerID, err := d.runtime.StartTask(ctx, customImageTag, args)
-
-	if err != nil {
-		return "", fmt.Errorf("failed to start task: %w", err)
-	}
-
-	return containerID, nil
 }
 
+func getTaskPayload(ctx context.Context, hash string, reg BlockRegistry) (object.TaskPayload, error) {
+	raw, err := reg.GetBlock(ctx, hash)
+	if err != nil {
+		return object.TaskPayload{}, fmt.Errorf("read block %s: %w", hash, err)
+	}
+
+	var payload object.TaskPayload
+
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return object.TaskPayload{}, fmt.Errorf("decode block payload %s: %w", hash, err)
+	}
+	return payload, nil
+}
+
+// buildTaskImage builds (or retrieves from local cache) the Docker image for a task payload.
+func (e *DaemonCore) buildTaskImage(ctx context.Context, payload object.TaskPayload) (string, error) {
+	return e.runtime.CreateImage(ctx, "qall-task", toBuilderPayload(payload))
+}
+
+// buildWorkerImage builds (or retrieves from local cache) the Docker image for a worker payload.
+func (e *DaemonCore) buildWorkerImage(ctx context.Context, payload object.TaskPayload) (string, error) {
+	return e.runtime.CreateImage(ctx, "qall-worker", toBuilderPayload(payload))
+}
+
+// startQuantumWorker resolves the worker payload, builds its image, and starts the worker container.
 func (e *DaemonCore) startQuantumWorker(
 	ctx context.Context,
 	taskRunId string,
 	workerHash string,
 	envVariables map[string]string,
-	workerProvider string,
+	providerName string,
 ) (*object.WorkerRun, error) {
+	workerPayload, err := getTaskPayload(ctx, workerHash, e.registry)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve worker payload %s: %w", workerHash, err)
+	}
 
-	log.Printf("[Core] Must start workers %s", workerHash)
+	workerImageTag, err := e.buildWorkerImage(ctx, workerPayload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build worker image %s: %w", workerHash, err)
+	}
+
+	return e.startQuantumWorkerWithImage(
+		ctx,
+		taskRunId,
+		workerHash,
+		workerImageTag,
+		workerPayload,
+		envVariables,
+		providerName,
+	)
+}
+
+// startQuantumWorkerWithImage starts a quantum worker container from an already-built image tag.
+func (e *DaemonCore) startQuantumWorkerWithImage(
+	ctx context.Context,
+	taskRunId string,
+	workerHash string,
+	workerImageTag string,
+	workerPayload object.TaskPayload,
+	envVariables map[string]string,
+	providerName string,
+) (*object.WorkerRun, error) {
+	workerRunId := uuid.New().String()
+	containerName := fmt.Sprintf("qall-worker-%s", workerRunId[:8])
+	port := "50055"
+	token := uuid.New().String()
+
+	workerArgs := object.WorkerRuntimeArgs{
+		Payload:              workerPayload,
+		WorkerRunId:          workerRunId,
+		TaskRunId:            taskRunId,
+		HostBlockRegistryDir: e.hostBlockRegistryDir,
+		WorkerHash:           workerHash,
+		Token:                token,
+		Port:                 port,
+		Name:                 containerName,
+		EnvironmentVariables: envVariables,
+	}
+
+	containerID, err := e.runtime.StartWorker(ctx, workerImageTag, workerArgs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start worker container: %w", err)
+	}
 
 	workerRun := &object.WorkerRun{
-		TaskRunId: taskRunId,
+		Id:          workerRunId,
+		TaskRunId:   taskRunId,
+		WorkerHash:  workerHash,
+		ContainerId: containerID,
+		Address:     net.JoinHostPort(containerName, port),
+		Provider:    providerName,
+		Status:      object.StatusRunning,
 	}
-
-	workerRunId, err := e.taskStore.CreateWorkerRun(
-		ctx,
-		*workerRun,
-	)
-
-	if err != nil {
-		e.stopWorkerRun(ctx, workerRun)
-		return nil, err
-	}
-
-	workerRun.Id = workerRunId
-
-	containerId, address, err := e.startWorker(
-		ctx,
-		workerHash,
-		workerRunId,
-		taskRunId,
-		envVariables,
-	)
-
-	if err != nil {
-		e.stopWorkerRun(ctx, workerRun)
-
-		return nil, fmt.Errorf(
-			"failed to start worker %s for input format %w",
-			workerHash,
-			err,
-		)
-	}
-
-	workerRun.ContainerId = containerId
-	workerRun.Address = address
-
-	_, err = e.taskStore.UpdateWorkerRun(
-		ctx,
-		*workerRun,
-	)
 
 	return workerRun, nil
 }
 
-func (e *DaemonCore) startWorker(
-	ctx context.Context,
-	workerHash string,
-	workerRunId string,
-	taskRunId string,
-	envVariables map[string]string,
-) (string, string, error) {
-	workerPayload, err := getWorkerPayload(
-		ctx,
-		workerHash,
-		e.registry,
-	)
+// PrebuildWorkflowImages resolves and builds all task and worker images for a workflow concurrently.
+// qall-builder enforces MaxConcurrency and singleflight deduplication under the hood.
+func (e *DaemonCore) PrebuildWorkflowImages(ctx context.Context, taskHashes []string, workerHashes []string) error {
+	g, groupCtx := errgroup.WithContext(ctx)
 
-	if err != nil {
-		return "", "", fmt.Errorf(
-			"failed to resolve worker payload %s: %w",
-			workerHash,
-			err,
-		)
-	}
-
-	targetImage := workerPayload.Image
-
-	if targetImage == "" {
-		targetImage = defaultImage
-	}
-
-	customImageTag, err := e.runtime.CreateImage(
-		ctx,
-		"qall-worker",
-		targetImage,
-		workerPayload.RuntimeQallVersion,
-		workerPayload.Requirements,
-	)
-
-	if err != nil {
-		return "", "", fmt.Errorf(
-			"failed to create worker image: %w",
-			err,
-		)
-	}
-
-	args := object.WorkerRuntimeArgs{
-		Payload:              workerPayload,
-		TaskRunId:            taskRunId,
-		Port:                 "50051",
-		HostBlockRegistryDir: e.hostBlockRegistryDir,
-		WorkerHash:           workerHash,
-		WorkerRunId:          workerRunId,
-		Name:                 fmt.Sprintf("qall-worker-%s", workerRunId[:8]),
-		EnvironmentVariables: envVariables,
-	}
-
-	containerID, err := e.runtime.StartWorker(
-		ctx,
-		customImageTag,
-		args,
-	)
-
-	if err != nil {
-		return "", "", fmt.Errorf(
-			"failed to start worker: %w",
-			err,
-		)
-	}
-
-	return containerID, fmt.Sprintf("%s:%s", args.Name, args.Port), nil
-}
-
-func (e *DaemonCore) watchTaskRun(ctx context.Context, taskRun object.TaskRun) {
-	watchdogCtx := context.WithoutCancel(ctx)
-
-	_ = e.watchdog.Watch(
-		taskRun.Id,
-		func() bool {
-			currentTaskRun, err := e.taskStore.GetTaskRun(watchdogCtx, taskRun.Id)
-
-			if err != nil {
-				log.Printf("[Watchdog Warning] Failed to get task run %s: %v", taskRun.Id, err)
-				return false
-			}
-
-			status, err := e.runtime.GetStatus(watchdogCtx, currentTaskRun.ContainerId)
-
-			if err != nil {
-				log.Printf("[Watchdog Warning] Failed to inspect container %s: %v", currentTaskRun.ContainerId, err)
-				return false
-			}
-
-			return status == object.StatusDone || status == object.StatusError
-		},
-		func() {
-			log.Printf("[Watchdog] TaskRun %s completed. Stopping associated quantum workers...", taskRun.Id)
-			if err := e.onTaskRunFinished(watchdogCtx, taskRun.Id); err != nil {
-				log.Printf("[Watchdog Error] Failed to cleanup workers for task %s: %v", taskRun.Id, err)
-			}
-		},
-	)
-}
-
-func (e *DaemonCore) onTaskRunFinished(
-	ctx context.Context,
-	taskRunID string,
-) error {
-	workers, err := e.taskStore.ListWorkerRunsByTask(
-		ctx,
-		taskRunID,
-	)
-
-	if err != nil {
-		log.Printf(
-			"[Warning] Failed to list workers for task %s: %v",
-			taskRunID,
-			err,
-		)
-
-		return err
-	}
-
-	for _, worker := range workers {
-		e.stopWorkerRun(ctx, &worker)
-
-		if err := e.taskStore.DeleteWorkerRun(
-			ctx,
-			worker.Id,
-		); err != nil {
-			log.Printf(
-				"[Warning] Failed to delete worker run %s: %v",
-				worker.Id,
-				err,
-			)
-
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (e *DaemonCore) stopWorkerRun(
-	ctx context.Context,
-	worker *object.WorkerRun,
-) error {
-	if worker == nil {
-		return nil
-	}
-
-	err := e.runtime.Stop(
-		ctx,
-		worker.ContainerId,
-	)
-
-	return err
-}
-
-func (e *DaemonCore) buildProviderEnvVars(providerName string, envs map[string]string) map[string]string {
-	if len(envs) == 0 {
-		return nil
-	}
-
-	envVars := make(map[string]string)
-	cleanProvider := strings.ToUpper(strings.TrimSpace(providerName))
-
-	envVars["QALL_PROVIDER_NAME"] = cleanProvider
-
-	for rawKey, value := range envs {
-		trimmedKey := strings.TrimSpace(rawKey)
-		if trimmedKey == "" {
+	seenTasks := make(map[string]struct{}, len(taskHashes))
+	for _, th := range taskHashes {
+		if th == "" {
 			continue
 		}
+		if _, ok := seenTasks[th]; ok {
+			continue
+		}
+		seenTasks[th] = struct{}{}
 
-		// Normalize key format (e.g., "secret-key" -> "SECRET_KEY")
-		normalizedKey := strings.ToUpper(strings.ReplaceAll(trimmedKey, "-", "_"))
-
-		envVars[fmt.Sprintf("QALL_PROVIDER_%s", normalizedKey)] = value
+		taskHash := th
+		g.Go(func() error {
+			payload, err := getTaskPayload(groupCtx, taskHash, e.registry)
+			if err != nil {
+				return fmt.Errorf("resolve task payload %s: %w", taskHash, err)
+			}
+			if _, err := e.buildTaskImage(groupCtx, payload); err != nil {
+				return fmt.Errorf("build task image %s: %w", taskHash, err)
+			}
+			return nil
+		})
 	}
 
-	return envVars
+	seenWorkers := make(map[string]struct{}, len(workerHashes))
+	for _, wh := range workerHashes {
+		if wh == "" {
+			continue
+		}
+		if _, ok := seenWorkers[wh]; ok {
+			continue
+		}
+		seenWorkers[wh] = struct{}{}
+
+		workerHash := wh
+		g.Go(func() error {
+			payload, err := getTaskPayload(groupCtx, workerHash, e.registry)
+			if err != nil {
+				return fmt.Errorf("resolve worker payload %s: %w", workerHash, err)
+			}
+			if _, err := e.buildWorkerImage(groupCtx, payload); err != nil {
+				return fmt.Errorf("build worker image %s: %w", workerHash, err)
+			}
+			return nil
+		})
+	}
+
+	return g.Wait()
 }
