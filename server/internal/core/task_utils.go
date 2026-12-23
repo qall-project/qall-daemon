@@ -22,14 +22,12 @@ func resolveImage(img string) string {
 	return img
 }
 
-// buildTaskImage builds (or retrieves from local cache) the Docker image for a task payload.
-func (e *DaemonCore) buildTaskImage(ctx context.Context, payload *object.Payload) (string, error) {
-	return e.runtime.CreateImage(ctx, "qall-task", payload)
+func (e *DaemonCore) buildTaskImage(ctx context.Context, payload dataobj.TaskPayload) (string, error) {
+	return e.runtime.CreateImage(ctx, "qall-task", payload.ToPayload())
 }
 
-// buildWorkerImage builds (or retrieves from local cache) the Docker image for a worker payload.
-func (e *DaemonCore) buildWorkerImage(ctx context.Context, payload *object.Payload) (string, error) {
-	return e.runtime.CreateImage(ctx, "qall-worker", payload)
+func (e *DaemonCore) buildWorkerImage(ctx context.Context, payload dataobj.WorkerPayload) (string, error) {
+	return e.runtime.CreateImage(ctx, "qall-worker", payload.ToPayload())
 }
 
 // startQuantumWorker resolves the worker payload, builds its image, and starts the worker container.
@@ -66,9 +64,7 @@ func (e *DaemonCore) startQuantumWorkerWithImage(
 	taskRunId string,
 	workerHash string,
 	workerImageTag string,
-	workerPayload *object.Payload,
 	envVariables map[string]string,
-	providerName string,
 ) (*object.WorkerRun, error) {
 	workerRun := &object.WorkerRun{
 		TaskRunId: taskRunId,
@@ -86,7 +82,6 @@ func (e *DaemonCore) startQuantumWorkerWithImage(
 	token := uuid.New().String()
 
 	workerArgs := object.WorkerRuntimeArgs{
-		Payload:              workerPayload,
 		WorkerRunId:          workerRunId,
 		TaskRunId:            taskRunId,
 		HostBlockRegistryDir: e.hostBlockRegistryDir,
@@ -133,7 +128,7 @@ func (e *DaemonCore) PrebuildWorkflowImages(ctx context.Context, taskHashes []st
 
 		taskHash := th
 		g.Go(func() error {
-			payload, err := GetTaskPayload(groupCtx, taskHash, e.registry)
+			payload, err := e.registry.GetTaskPayload(groupCtx, taskHash)
 			if err != nil {
 				return fmt.Errorf("resolve task payload %s: %w", taskHash, err)
 			}
@@ -156,7 +151,7 @@ func (e *DaemonCore) PrebuildWorkflowImages(ctx context.Context, taskHashes []st
 
 		workerHash := wh
 		g.Go(func() error {
-			payload, err := GetWorkerPayload(groupCtx, workerHash, e.registry)
+			payload, err := e.registry.GetWorkerPayload(groupCtx, workerHash)
 			if err != nil {
 				return fmt.Errorf("resolve worker payload %s: %w", workerHash, err)
 			}

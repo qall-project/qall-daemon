@@ -7,11 +7,11 @@ import (
 
 	"github.com/qall-project/qall-daemon/server/internal/datastore"
 	"github.com/qall-project/qall-daemon/server/internal/object"
-	"github.com/qall-project/qall-daemon/server/internal/registry"
 	"github.com/qall-project/qall-daemon/server/internal/runtime"
 	"github.com/qall-project/qall-daemon/server/internal/watchdog"
 
 	"github.com/qall-project/qall-registry/server/pkg/blockstores"
+	runnerbs "github.com/qall-project/qall-runner/pkg/blockstore"
 )
 
 // taskDataloaderScope is the dataloader bookkeeping of one task run: the run it
@@ -38,7 +38,7 @@ type taskFinalizerRuntime interface {
 }
 
 type DaemonCore struct {
-	registry             registry.RegistryProvider
+	registry             runnerbs.BlockWorkspace
 	hostBlockRegistryDir string
 	taskStore            datastore.MetadataStore
 	artifactStore        blockstores.BlockStore
@@ -64,15 +64,13 @@ type DaemonCore struct {
 }
 
 func NewDaemonCore(
-	reg registry.RegistryProvider,
+	reg runnerbs.BlockWorkspace,
 	hostBlockRegistryDir string,
 	meta datastore.MetadataStore,
 	bs blockstores.BlockStore,
-	runtime runtime.Runtime,
+	rt runtime.Runtime,
 ) (*DaemonCore, error) {
-
-	watchdog, err := watchdog.NewWatchdog(context.TODO())
-
+	wd, err := watchdog.NewWatchdog(context.TODO())
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +80,8 @@ func NewDaemonCore(
 		hostBlockRegistryDir: hostBlockRegistryDir,
 		taskStore:            meta,
 		artifactStore:        bs,
-		runtime:              runtime,
-		watchdog:             watchdog,
+		runtime:              rt,
+		watchdog:             wd,
 		resourceAssignments:  make(map[string]*object.ResourceAssignment),
 		runDataloaders:       make(map[string]map[string][]object.DataloaderSpec),
 		runDataloaderVolumes: make(map[string]map[string]int),
