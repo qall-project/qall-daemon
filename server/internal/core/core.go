@@ -92,7 +92,7 @@ func NewDaemonCore(
 // removeDataloaderVolumes removes the given dataloader volumes of a run when the
 // runtime supports it. It is best-effort: a volume that cannot be removed is
 // swept by ReapRunDataloaderVolumes on shutdown.
-func (e *DaemonCore) removeDataloaderVolumes(ctx context.Context, workflowRunID string, names []string) {
+func (e *DaemonCore) RemoveDataloaderVolumes(ctx context.Context, workflowRunID string, names []string) {
 	if len(names) == 0 {
 		return
 	}
@@ -110,7 +110,7 @@ func (e *DaemonCore) removeDataloaderVolumes(ctx context.Context, workflowRunID 
 // finalizeTaskContainer removes a successful task container (along with its
 // token file and per-task dataloader volumes) while leaving failed containers
 // intact for `docker logs` debugging.
-func (e *DaemonCore) finalizeTaskContainer(ctx context.Context, containerID, taskRunID string, succeeded bool) {
+func (e *DaemonCore) FinalizeTaskContainer(ctx context.Context, containerID, taskRunID string, succeeded bool) {
 	finalizer, ok := e.runtime.(taskFinalizerRuntime)
 	if !ok {
 		return
@@ -129,7 +129,7 @@ func (e *DaemonCore) StopAllTasks(ctx context.Context) error {
 	stopErr := e.runtime.StopAll(ctx)
 
 	if volumeRuntime, ok := e.runtime.(dataloaderVolumeRuntime); ok {
-		for _, runID := range e.knownWorkflowRunIDs() {
+		for _, runID := range e.KnownWorkflowRunIDs() {
 			if err := volumeRuntime.ReapRunDataloaderVolumes(ctx, runID); err != nil {
 				log.Printf("[Daemon-Shutdown] Failed to reap dataloader volumes of workflow run %s: %v", runID, err)
 

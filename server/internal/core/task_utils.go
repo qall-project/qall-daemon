@@ -212,14 +212,16 @@ func (e *DaemonCore) watchTaskRun(ctx context.Context, taskRun object.TaskRun) {
 		taskRun.Id,
 		func() bool {
 			currentTaskRun, err := e.taskStore.GetTaskRun(watchdogCtx, taskRun.Id)
-
 			if err != nil {
 				log.Printf("[Watchdog Warning] Failed to get task run %s: %v", taskRun.Id, err)
 				return false
 			}
 
-			status, err := e.runtime.GetStatus(watchdogCtx, currentTaskRun.ContainerId)
+			if currentTaskRun.Status == object.StatusDone || currentTaskRun.Status == object.StatusError {
+				return true
+			}
 
+			status, err := e.runtime.GetStatus(watchdogCtx, currentTaskRun.ContainerId)
 			if err != nil {
 				log.Printf("[Watchdog Warning] Failed to inspect container %s: %v", currentTaskRun.ContainerId, err)
 				return false
