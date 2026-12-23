@@ -329,7 +329,23 @@ func (f *fakeContainerRuntime) Stop(_ context.Context, containerID string) error
 	return nil
 }
 
-func (d *fakeContainerRuntime) FinalizeTask(ctx context.Context, containerID, taskRunID string, succeeded bool) error {
+func (f *fakeContainerRuntime) Remove(_ context.Context, _ string) error {
+	return nil
+}
+
+func (f *fakeContainerRuntime) FinalizeTask(_ context.Context, _, _ string, _ bool) error {
+	return nil
+}
+
+func (f *fakeContainerRuntime) ReapTaskDataloaderVolumes(_ context.Context, _ string) error {
+	return nil
+}
+
+func (f *fakeContainerRuntime) ReapRunDataloaderVolumes(_ context.Context, _ string) error {
+	return nil
+}
+
+func (f *fakeContainerRuntime) RemoveDataloaderVolumes(_ context.Context, _ string, _ []string) error {
 	return nil
 }
 
