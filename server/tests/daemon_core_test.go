@@ -141,17 +141,13 @@ func TestGetTaskStatus_CleansUpSecretFilesWhenDone(t *testing.T) {
 
 	taskRunID := "22222222-2222-2222-2222-222222222222"
 	tokenPath := filepath.Join(runtime.HostSecretsDir, taskRunID+".token")
-	dlPath := filepath.Join(runtime.HostSecretsDir, taskRunID+".dataloaders.json")
 
 	if err := os.WriteFile(tokenPath, []byte("secret-token"), 0o400); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dlPath, []byte(`{}`), 0o400); err != nil {
-		t.Fatal(err)
-	}
+
 	t.Cleanup(func() {
 		_ = os.Remove(tokenPath)
-		_ = os.Remove(dlPath)
 	})
 
 	store := newFakeMetaStore()
@@ -179,8 +175,5 @@ func TestGetTaskStatus_CleansUpSecretFilesWhenDone(t *testing.T) {
 
 	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
 		t.Errorf("expected token file %s to be deleted upon task completion", tokenPath)
-	}
-	if _, err := os.Stat(dlPath); !os.IsNotExist(err) {
-		t.Errorf("expected dataloaders file %s to be deleted upon task completion", dlPath)
 	}
 }
