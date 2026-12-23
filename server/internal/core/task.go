@@ -118,9 +118,7 @@ func (e *DaemonCore) RunTask(
 			taskRun.Id,
 			workerHash,
 			workerImageTag,
-			workerPayload,
 			envVariables,
-			providerName,
 		)
 
 		if err != nil {
@@ -132,7 +130,7 @@ func (e *DaemonCore) RunTask(
 	}
 
 	taskRuntimeArgs := object.TaskRuntimeArgs{
-		Payload:              taskPayload,
+		// Payload:              taskPayload,
 		TaskRunId:            taskRunId,
 		WorkflowRunId:        workflowRunId,
 		HostBlockRegistryDir: e.hostBlockRegistryDir,

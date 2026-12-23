@@ -10,7 +10,8 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/qall-project/qall-data/go/pkg/object"
+	"github.com/qall-project/qall-daemon/server/internal/object"
+	dataobj "github.com/qall-project/qall-data/go/pkg/object"
 )
 
 const defaultImage = "docker-proxy.internal.scaleway.com/python:3.13-slim"
@@ -38,7 +39,7 @@ func (e *DaemonCore) startQuantumWorker(
 	envVariables map[string]string,
 	providerName string,
 ) (*object.WorkerRun, error) {
-	workerPayload, err := GetWorkerPayload(ctx, workerHash, e.registry)
+	workerPayload, err := e.registry.GetWorkerPayload(ctx, workerHash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve worker payload %s: %w", workerHash, err)
 	}
@@ -53,9 +54,7 @@ func (e *DaemonCore) startQuantumWorker(
 		taskRunId,
 		workerHash,
 		workerImageTag,
-		workerPayload,
 		envVariables,
-		providerName,
 	)
 }
 

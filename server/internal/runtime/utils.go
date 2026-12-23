@@ -15,8 +15,6 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/object"
 )
 
-const HostSandboxDir = "/tmp/qall/unifs"
-
 func resolveDaemonAddr(ctx context.Context, cli *client.Client, networkID string, daemonAddr string) (addr string, containerized bool, err error) {
 	if daemonAddr != "" {
 		return daemonAddr, false, nil

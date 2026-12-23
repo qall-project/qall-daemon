@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/qall-project/qall-daemon/server/internal/datastore"
-	registryclient "github.com/qall-project/qall-registry/client/go/pkg/client"
-	bs "github.com/qall-project/qall-registry/server/pkg/blockstores"
+	registryclient "github.com/qall-project/qall-registry/client/go/pkg/api"
+	bs "github.com/qall-project/qall-registry/server/pkg/blockstore"
 	runnerbs "github.com/qall-project/qall-runner/pkg/blockstore"
 )
 

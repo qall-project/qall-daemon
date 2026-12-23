@@ -6,7 +6,7 @@ import (
 	"os"
 
 	"github.com/qall-project/qall-daemon/server/internal/datastore"
-	bs "github.com/qall-project/qall-registry/server/pkg/blockstores"
+	bs "github.com/qall-project/qall-registry/server/pkg/blockstore"
 	runnerbs "github.com/qall-project/qall-runner/pkg/blockstore"
 )
 

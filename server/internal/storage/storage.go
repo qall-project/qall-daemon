@@ -2,14 +2,14 @@ package storage
 
 import (
 	"github.com/qall-project/qall-daemon/server/internal/datastore"
-	"github.com/qall-project/qall-registry/server/pkg/blockstores"
+	"github.com/qall-project/qall-registry/server/pkg/blockstore"
 	runnerbs "github.com/qall-project/qall-runner/pkg/blockstore"
 )
 
 type StorageCollection struct {
 	RegistryProvider   runnerbs.BlockWorkspace
 	MetaStore          datastore.MetadataStore
-	ArtifactBlockStore blockstores.BlockStore
+	ArtifactBlockStore blockstore.BlockStore
 	Close              func()
 }
 

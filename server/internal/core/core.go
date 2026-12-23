@@ -10,7 +10,7 @@ import (
 	"github.com/qall-project/qall-daemon/server/internal/runtime"
 	"github.com/qall-project/qall-daemon/server/internal/watchdog"
 
-	"github.com/qall-project/qall-registry/server/pkg/blockstores"
+	"github.com/qall-project/qall-registry/server/pkg/blockstore"
 	runnerbs "github.com/qall-project/qall-runner/pkg/blockstore"
 )
 
@@ -41,7 +41,7 @@ type DaemonCore struct {
 	registry             runnerbs.BlockWorkspace
 	hostBlockRegistryDir string
 	taskStore            datastore.MetadataStore
-	artifactStore        blockstores.BlockStore
+	artifactStore        blockstore.BlockStore
 	runtime              runtime.Runtime
 	resourceAssignments  map[string]*object.ResourceAssignment
 	watchdog             watchdog.WatchDog
@@ -67,7 +67,7 @@ func NewDaemonCore(
 	reg runnerbs.BlockWorkspace,
 	hostBlockRegistryDir string,
 	meta datastore.MetadataStore,
-	bs blockstores.BlockStore,
+	bs blockstore.BlockStore,
 	rt runtime.Runtime,
 ) (*DaemonCore, error) {
 	wd, err := watchdog.NewWatchdog(context.TODO())

@@ -124,6 +124,7 @@ func (d *DockerRuntime) CreateImage(ctx context.Context, targetImageName string,
 		DevDir:          strings.TrimSpace(os.Getenv("QALL_DEV_DIR")),
 		Payload:         payload,
 	})
+
 	if err != nil {
 		return "", fmt.Errorf("failed to trigger image build: %w", err)
 	}

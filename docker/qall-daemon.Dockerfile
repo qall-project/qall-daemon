@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 \
     -trimpath \
     -ldflags="-s -w" \
     -o /qall-daemon \
-    ./cmd/start_daemon.go
+    ./cmd/main.go
 
 
 FROM alpine:3.22
